@@ -1,3 +1,8 @@
+# =============================================================================
+# Ergänze Input File und OUTPUT FOLDER
+# 
+# =============================================================================
+
 from __future__ import annotations
 import argparse,csv,json,math
 from collections import defaultdict
@@ -6,10 +11,14 @@ from pathlib import Path
 from statistics import mean,stdev
 import matplotlib.pyplot as plt
 
+
+INPUT_FILE = Path(r"data\ethylacetat_test_260914.json")
+OUTPUT_FOLDER = Path(r"analysis\ethylacetat_experiment")
+
 def args():
  p=argparse.ArgumentParser(description="ADMX-EIT Feuchteexperiment: adj+adj2, Zeit, MIST, Frequenzranking")
- p.add_argument("input",nargs="?",type=Path,default=Path("data/humidity_test_260914.json"))
- p.add_argument("--out",type=Path,default=Path("analysis/humidity_experiment"))
+ p.add_argument("input",nargs="?",type=Path,default=INPUT_FILE)
+ p.add_argument("--out",type=Path,default=OUTPUT_FOLDER)
  p.add_argument("--baseline-cycles",type=int,default=None)
  p.add_argument("--frequency",type=float,default=None,help="kHz, z.B. 100")
  return p.parse_args()
