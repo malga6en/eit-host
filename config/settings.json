@@ -1,11 +1,11 @@
 {
   "measurement": {
-    "mode": "normal",
-    "output_file": "data/messungen1.json"
+    "mode": "sweep",
+    "output_file": "data/messungenadjauto.json"
   },
 
   "calibration": {
-    "frequency_file": "config/calibration_frequencies_full.json",
+    "frequency_file": "config/calibration_frequencies_calib_260911.json",
     "profile_directory": "calibration_profiles"
   },
 

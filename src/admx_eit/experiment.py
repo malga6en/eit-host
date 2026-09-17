@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-import time
 import json
+import time
+from datetime import datetime
 from pathlib import Path
 
-from .acquisition import run_pattern, run_save
+from .acquisition import run_auto_adjacent, run_auto_adjacent2
+from .calibration import CALIBRATION_FREQUENCY_FILE, load_calibration_frequencies
 from .logging_utils import JsonLogger
 from .protocol import SerialBridge
 
@@ -14,172 +16,129 @@ SETTINGS_FILE = PROJECT_ROOT / "config" / "settings.json"
 with SETTINGS_FILE.open("r", encoding="utf-8") as f:
     SETTINGS = json.load(f)
 
-AUTO_DURATION_SECONDS = float(
-    SETTINGS["auto"]["duration_seconds"]
-)
+AUTO_DURATION_SECONDS = float(SETTINGS["auto"]["duration_seconds"])
+AUTO_WAIT_SECONDS = float(SETTINGS["auto"]["wait_seconds"])
+DEFAULT_MIST_ON_AFTER_SECONDS = 300.0
 
-AUTO_WAIT_SECONDS = float(
-    SETTINGS["auto"]["wait_seconds"]
-)
+
+def _set_mist(bridge: SerialBridge, enabled: bool) -> None:
+    command = "mist 1" if enabled else "mist 0"
+    response = bridge.send_and_wait_for(
+        command,
+        markers=("MIST", "ERR"),
+        timeout=5.0,
+    )
+    if "ERR" in response:
+        raise RuntimeError(f"{command}: {response.strip()}")
+    print(f"[AUTO] {command} -> {response.strip()}")
+
 
 def run_automatic_measurements(
     bridge: SerialBridge,
     logger: JsonLogger,
     duration_seconds: float = AUTO_DURATION_SECONDS,
     wait_seconds: float = AUTO_WAIT_SECONDS,
+    mist_on_after_seconds: float = DEFAULT_MIST_ON_AFTER_SECONDS,
 ) -> None:
-    """
-    Wiederholt für die angegebene Dauer:
+    """Repeat complete ring-1 + ring-2 multifrequency ADJ cycles and control mist."""
+    if duration_seconds <= 0:
+        raise ValueError("duration_seconds must be > 0")
+    if wait_seconds < 0:
+        raise ValueError("wait_seconds must be >= 0")
+    if mist_on_after_seconds < 0:
+        raise ValueError("mist_on_after_seconds must be >= 0")
+    if mist_on_after_seconds >= duration_seconds:
+        raise ValueError("mist_on_after_seconds must be smaller than duration_seconds")
 
-    1. Sweep Ring 1 mit Elektroden 1 und 5
-    2. Sweep Ring 2 mit Elektroden 9 und 13
-    3. Sweep-Modus ausschalten
-    4. ADJ Ring 1 bei 8500 Hz
-    5. ADJ Ring 2 bei 8500 Hz
-    6. Warten
-    """
-
-    start_time = time.monotonic()
-    end_time = start_time + duration_seconds
+    frequencies = load_calibration_frequencies(CALIBRATION_FREQUENCY_FILE)
+    start_monotonic = time.monotonic()
+    end_monotonic = start_monotonic + duration_seconds
+    experiment_started_at = datetime.now().isoformat(timespec="seconds")
     cycle = 0
+    mist_active = False
+    mist_event_elapsed = None
+    mist_event_timestamp = None
 
     print(
-        f"[AUTO] Gestartet: Dauer={duration_seconds:.0f} s, "
-        f"Wartezeit={wait_seconds:.0f} s"
+        f"[AUTO] Start: Dauer={duration_seconds:.0f} s, Pause={wait_seconds:.0f} s, "
+        f"Mist-Ziel={mist_on_after_seconds:.0f} s"
     )
+    print("[AUTO] Pro Zyklus: AUTOADJ Ring 1 (S1-S8) + AUTOADJ2 Ring 2 (S9-S16).")
+    print("[AUTO] MIST wird erst nach Abschluss BEIDER Ringe eines Zyklus geschaltet.")
     print("[AUTO] Abbruch jederzeit mit Strg+C.")
 
-    while time.monotonic() < end_time:
-        cycle += 1
+    _set_mist(bridge, False)
 
-        print(f"\n========== Zyklus {cycle} ==========")
+    try:
+        while time.monotonic() < end_monotonic:
+            cycle += 1
+            frame_start_elapsed = time.monotonic() - start_monotonic
 
+            metadata = {
+                "experiment": {
+                    "type": "humidity",
+                    "experiment_started_at": experiment_started_at,
+                    "duration_seconds": duration_seconds,
+                    "pause_seconds": wait_seconds,
+                    "mist_on_after_seconds_requested": mist_on_after_seconds,
+                    "mist_on_elapsed_seconds_actual": mist_event_elapsed,
+                    "mist_on_timestamp": mist_event_timestamp,
+                    "cycle": cycle,
+                    "frame_start_elapsed_seconds": frame_start_elapsed,
+                    "mist_active_at_frame_start": mist_active,
+                    "frequencies_khz": frequencies,
+                }
+            }
+
+            print(
+                f"\n========== AUTOADJ Zyklus {cycle} "
+                f"(t={frame_start_elapsed:.1f} s, mist={'ON' if mist_active else 'OFF'}) =========="
+            )
+
+            # Ring 1: S1..S8
+            metadata_ring1 = {
+                "experiment": {**metadata["experiment"], "ring": 1, "electrodes": "S1-S8"}
+            }
+            run_auto_adjacent(bridge, logger, run_metadata=metadata_ring1)
+
+            # Ring 2: S9..S16. The same 8-electrode ADJ geometry is shifted by +8.
+            metadata_ring2 = {
+                "experiment": {**metadata["experiment"], "ring": 2, "electrodes": "S9-S16"}
+            }
+            run_auto_adjacent2(bridge, logger, run_metadata=metadata_ring2)
+
+            # Switch mist only after BOTH rings of the current cycle are complete.
+            elapsed_after_frame = time.monotonic() - start_monotonic
+            if not mist_active and elapsed_after_frame >= mist_on_after_seconds:
+                _set_mist(bridge, True)
+                mist_active = True
+                mist_event_elapsed = elapsed_after_frame
+                mist_event_timestamp = datetime.now().isoformat(timespec="seconds")
+                print(
+                    f"[AUTO] MIST ON nach abgeschlossenem Frame: "
+                    f"t={mist_event_elapsed:.1f} s "
+                    f"(Soll={mist_on_after_seconds:.1f} s)"
+                )
+
+            remaining = end_monotonic - time.monotonic()
+            if remaining <= 0:
+                break
+
+            actual_wait = min(wait_seconds, remaining)
+            if actual_wait > 0:
+                print(f"[AUTO] Pause {actual_wait:.1f} s ...")
+                time.sleep(actual_wait)
+            else:
+                print("[AUTO] Naechster Zyklus sofort.")
+
+    finally:
         try:
-            # -----------------------------------------------------
-            # 1. Sweep-Modus konfigurieren
-            # -----------------------------------------------------
-            sweep_commands = [
-                "sweep_type frequency 0.2 10000",
-                "count 100",
-                "average 10",
-            ]
+            _set_mist(bridge, False)
+        except Exception as exc:
+            print(f"[AUTO][WARN] mist off fehlgeschlagen: {exc}")
 
-            for command in sweep_commands:
-                print(f"[AUTO] {command}")
-                bridge.send_admx(command, timeout=15.0)
-
-            # -----------------------------------------------------
-            # 2. Sweep Ring 1: Elektroden 1 und 5
-            # -----------------------------------------------------
-            print("\n[AUTO] Sweep Ring 1: Elektroden 1 und 5")
-
-            response = bridge.send_and_wait_for(
-                "el 1 5 1 5",
-                markers=("EL HCUR=", "ERR"),
-                timeout=5.0,
-            )
-
-            if "ERR" in response:
-                raise RuntimeError(
-                    f"Sweep Ring 1 – Elektrodenfehler: "
-                    f"{response.strip()}"
-                )
-
-            run_save(
-                bridge,
-                logger,
-                measurement_mode="sweep",
-                pattern="sweep_ring1",
-            )
-
-            # -----------------------------------------------------
-            # 3. Sweep Ring 2: Elektroden 9 und 13
-            # -----------------------------------------------------
-            print("\n[AUTO] Sweep Ring 2: Elektroden 9 und 13")
-
-            response = bridge.send_and_wait_for(
-                "el 9 13 9 13",
-                markers=("EL HCUR=", "ERR"),
-                timeout=5.0,
-            )
-
-            if "ERR" in response:
-                raise RuntimeError(
-                    f"Sweep Ring 2 – Elektrodenfehler: "
-                    f"{response.strip()}"
-                )
-
-            run_save(
-                bridge,
-                logger,
-                measurement_mode="sweep",
-                pattern="sweep_ring2",
-            )
-
-            # -----------------------------------------------------
-            # 4. Sweep ausschalten und Einzelmessung konfigurieren
-            # -----------------------------------------------------
-            normal_commands = [
-                "sweep_type off",
-                "count 1",
-                "average 5",
-                "frequency 8500",
-            ]
-
-            for command in normal_commands:
-                print(f"[AUTO] {command}")
-                bridge.send_admx(command, timeout=15.0)
-
-            # -----------------------------------------------------
-            # 5. ADJ Ring 1: Elektroden 1–8
-            # -----------------------------------------------------
-            print("\n[AUTO] ADJ Ring 1: Elektroden 1–8")
-
-            run_pattern(
-                bridge,
-                "adj",
-                logger=logger,
-                measurement_mode="normal",
-            )
-
-            # -----------------------------------------------------
-            # 6. ADJ Ring 2: Elektroden 9–16
-            # -----------------------------------------------------
-            print("\n[AUTO] ADJ Ring 2: Elektroden 9–16")
-
-            run_pattern(
-                bridge,
-                "adj2",
-                logger=logger,
-                measurement_mode="normal",
-            )
-
-        except (TimeoutError, RuntimeError) as exc:
-            print(f"[AUTO][ERR] Zyklus {cycle}: {exc}")
-
-        # ---------------------------------------------------------
-        # 7. Prüfen, ob die Gesamtdauer erreicht wurde
-        # ---------------------------------------------------------
-        remaining_duration = end_time - time.monotonic()
-
-        if remaining_duration <= 0:
-            break
-
-        # ---------------------------------------------------------
-        # 8. Zwischen den vollständigen Zyklen warten
-        # ---------------------------------------------------------
-        actual_wait = min(wait_seconds, remaining_duration)
-
-        print(
-            f"\n[AUTO] Zyklus {cycle} beendet. "
-            f"Warte {actual_wait:.1f} Sekunden ..."
-        )
-
-        time.sleep(actual_wait)
-
-    elapsed = time.monotonic() - start_time
-
+    elapsed = time.monotonic() - start_monotonic
     print(
-        f"\n[AUTO] Beendet nach {elapsed / 60:.1f} Minuten "
-        f"und {cycle} Zyklen."
+        f"\n[AUTO] Beendet nach {elapsed / 60:.1f} min, {cycle} Zyklen. "
+        f"MIST ON t={mist_event_elapsed if mist_event_elapsed is not None else 'nicht erreicht'} s."
     )

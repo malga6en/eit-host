@@ -1,3 +1,47 @@
+"""
+ADMX-EIT TERMINAL – QUICK REFERENCE
+===================================
+
+Start from project root:
+    pip install -e .                  # einmalig
+    python -m admx_eit.terminal
+
+Measurement:
+    z                                # Einzelmessung
+    adj                              # ADJ Ring 1 (S1-S8), aktuelle Frequenz
+    adj2                             # ADJ Ring 2 (S9-S16), aktuelle Frequenz
+    savefreq                         # Frequenzliste, aktuelle Elektroden
+    autoadj                          # Frequenzliste x ADJ Ring 1
+    autoadj2                         # Frequenzliste x ADJ Ring 2
+
+Humidity experiment:
+    auto <duration_s> <pause_s> <mist_on_s>
+
+Example:
+    auto 2100 0 300
+    # 2100 s = 35 min Gesamtdauer
+    #    0 s = keine Pause zwischen Zyklen
+    #  300 s = MIST nach >= 5 min einschalten
+    # MIST wird erst nach vollständigem ADJ + ADJ2 Zyklus eingeschaltet.
+
+Mist:
+    mist on                          # Feuchtluft EIN
+    mist off                         # Feuchtluft AUS
+
+Setup:
+    elshow                           # aktuelle MUX-Konfiguration
+    setgain ch0 1
+    setgain ch1 0
+    mdelay 1
+
+Analysis (from project root):
+    python analysis/analyze_autoadj.py data/DATEI.json --summary
+
+Monday:
+    python -m admx_eit.terminal
+    auto 2100 0 300
+"""
+
 #!/usr/bin/env python3
 from __future__ import annotations
 
@@ -7,7 +51,7 @@ import json
 
 from serial.tools import list_ports
 
-from .acquisition import run_frequency_list_measurement, run_pattern, run_save
+from .acquisition import run_auto_adjacent, run_auto_adjacent2, run_frequency_list_measurement, run_pattern, run_save
 from .calibration import load_calibration_profile, run_automatic_calibration, save_calibration_profile
 from .experiment import run_automatic_measurements
 from .logging_utils import JsonLogger
@@ -69,8 +113,8 @@ def main() -> int:
     print(f"Verbunden mit {port} @ {args.baud}")
     print(
         "Befehle: el ... | elshow | z | env | *idn? | help | "
-        "adj | adj2 | opp | save | savefreq | "
-        "auto [dauer_s] [wartezeit_s] | autocalib | "
+        "adj | adj2 | opp | save | savefreq | autoadj | autoadj2 | "
+        "auto [dauer_s pause_s mist_nach_s] | autocalib | "
         "savecal <name> | loadcal <name> | exit"
     )
 
@@ -89,18 +133,40 @@ def main() -> int:
             if line.lower() in ("exit", "quit", "q"):
                 break
 
-            if line.lower() == "auto":
+            if line.lower() == "auto" or line.lower().startswith("auto "):
+                parts = line.split()
+                if len(parts) not in (1, 4):
+                    print("[AUTO][ERR] Verwendung: auto [dauer_s pause_s mist_nach_s]")
+                    print("[AUTO] Beispiel: auto 2100 0 300")
+                    continue
                 try:
-                    # Keine Parameter übergeben:
-                    # experiment.py verwendet die Werte aus settings.json
-                    run_automatic_measurements(
-                        bridge,
-                        logger,
+                    kwargs = {}
+                    if len(parts) == 4:
+                        duration_seconds = float(parts[1])
+                        wait_seconds = float(parts[2])
+                        mist_on_after_seconds = float(parts[3])
+                        if (
+                            duration_seconds <= 0
+                            or wait_seconds < 0
+                            or mist_on_after_seconds < 0
+                            or mist_on_after_seconds >= duration_seconds
+                        ):
+                            raise ValueError
+                        kwargs = {
+                            "duration_seconds": duration_seconds,
+                            "wait_seconds": wait_seconds,
+                            "mist_on_after_seconds": mist_on_after_seconds,
+                        }
+                    run_automatic_measurements(bridge, logger, **kwargs)
+                except ValueError:
+                    print(
+                        "[AUTO][ERR] Dauer > 0, Pause >= 0 und "
+                        "0 <= mist_nach_s < Dauer erforderlich."
                     )
-
                 except KeyboardInterrupt:
                     print("\n[AUTO] Durch Benutzer abgebrochen.")
-
+                except (TimeoutError, RuntimeError) as exc:
+                    print(f"[AUTO][ERR] {exc}")
                 continue
 
             if line.lower() == "autocalib":
@@ -164,6 +230,30 @@ def main() -> int:
                     print("\n[SAVEFREQ] Durch Benutzer abgebrochen.")
                 except (TimeoutError, RuntimeError) as exc:
                     print(f"[SAVEFREQ][ERR] {exc}")
+                continue
+
+            if line.lower() == "autoadj":
+                try:
+                    run_auto_adjacent(
+                        bridge,
+                        logger,
+                    )
+                except KeyboardInterrupt:
+                    print("\n[AUTOADJ] Durch Benutzer abgebrochen.")
+                except (TimeoutError, RuntimeError) as exc:
+                    print(f"[AUTOADJ][ERR] {exc}")
+                continue
+
+            if line.lower() == "autoadj2":
+                try:
+                    run_auto_adjacent2(
+                        bridge,
+                        logger,
+                    )
+                except KeyboardInterrupt:
+                    print("\n[AUTOADJ2] Durch Benutzer abgebrochen.")
+                except (TimeoutError, RuntimeError) as exc:
+                    print(f"[AUTOADJ2][ERR] {exc}")
                 continue
 
             lower_line = line.lower()

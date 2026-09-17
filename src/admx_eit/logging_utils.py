@@ -144,6 +144,7 @@ class JsonLogger:
         end_timestamp: str,
         end_env: Optional[Tuple[float, float]],
         measurements: Sequence[dict[str, Any]],
+        metadata: Optional[dict[str, Any]] = None,
     ) -> str:
         data = self._load()
         runs = data["runs"]
@@ -159,6 +160,9 @@ class JsonLogger:
             "end_env": None,
             "measurements": list(measurements),
         }
+
+        if metadata is not None:
+            run["metadata"] = metadata
 
         if start_env is not None:
             run["start_env"] = {
