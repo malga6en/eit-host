@@ -100,36 +100,35 @@ eit-host/
 
 ## Installation
 
+The host requires Python 3.10 or later. For the Windows laboratory GUI, use Python 3.12 with Tcl/Tk installed.
+
 ### 1. Clone the repository
 
-```bash
-git clone [<repository-url>](https://github.com/malga6en/eit-host.git)
+```text
+git clone https://github.com/malga6en/eit-host.git
 cd eit-host
 ```
 
-### 2. Create a virtual environment
+### 2. Create the environment and install the project
 
-Windows:
+On Windows, run from the project directory. Make sure the intended Python installation is on `PATH`.
 
 ```powershell
+python --version
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m pip check
 ```
 
-Linux/macOS:
+On Linux or macOS, use the Python executable inside the environment.
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
+./.venv/bin/python -m pip install -e .
+./.venv/bin/python -m pip check
 ```
 
-### 3. Install the project
-
-```bash
-python -m pip install -e .
-```
-
-The editable installation allows modifications inside `src/admx_eit/` to take effect without reinstalling the package.
+`pyproject.toml` declares the dependencies installed by `pip install -e .`. If you want to run the EIT reconstruction in `analysis/eit.py`, use `pip install -e ".[reconstruction]"` with the same Python executable. The laboratory GUI and CSV merge work with the base installation.
 
 ## Configuration
 
@@ -148,7 +147,7 @@ Example:
     "output_file": "data/messungen.json"
   },
   "calibration": {
-    "frequency_file": "config/calibration_frequencies_full.json",
+    "frequency_file": "config/calibration_frequencies_calib_260911.json",
     "profile_directory": "calibration_profiles"
   },
   "auto": {
@@ -194,7 +193,7 @@ Defines the frequency list used for frequency measurements and calibration.
 Example:
 
 ```json
-"frequency_file": "config/calibration_frequencies_full.json"
+"frequency_file": "config/calibration_frequencies_calib_260911.json"
 ```
 
 `profile_directory`
@@ -238,7 +237,7 @@ Start the laboratory interface from the project directory with the existing Pyth
 .\.venv\Scripts\python.exe -m admx_eit.gui
 ```
 
-On a fresh Windows checkout, create the environment with `py -m venv .venv` and install the project with `.\.venv\Scripts\python.exe -m pip install -e .`. If you use profile-based gain, copy the calibration JSON for the instrument into `calibration_profiles/` or select it from the GUI.
+To check Tcl/Tk on Windows, run `.\.venv\Scripts\python.exe -m tkinter`. If you use profile-based gain, copy the calibration JSON for the instrument into `calibration_profiles/` or select it from the GUI.
 
 1. Select the COM port and connect.
 2. Select **Gain im Versuch** in **Kalibrierung**. When loading a profile manually, select its JSON file and click **Profil in ADMX laden**. Check the displayed gain and frequency coverage.

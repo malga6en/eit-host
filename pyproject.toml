@@ -15,5 +15,8 @@ dependencies = [
     "scipy>=1.11",
 ]
 
+[project.optional-dependencies]
+reconstruction = ["pyeit>=1.2.4"]
+
 [tool.setuptools.packages.find]
 where = ["src"]
