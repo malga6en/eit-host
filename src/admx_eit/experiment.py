@@ -14,18 +14,18 @@ from threading import Event
 from uuid import uuid4
 
 from .acquisition import (
-    ADJACENT_PAIRS,
-    ELECTRODES_PER_RING,
     AcquisitionStopped,
     MeasurementSettings,
+    RingFrame,
     configure_impedance_measurements,
-    measure_adjacent_frame,
+    measure_ring_frame,
     read_environment,
-    save_adjacent_run,
+    save_ring_run,
 )
 from .calibration import CALIBRATION_FREQUENCY_FILE, load_calibration_frequencies, select_admx_frequency, validate_frequencies
-from .eit_export import EIT_FRAME_COLUMNS, write_eit_frame
+from .eit_export import CHANNEL_MAP_IDS, EIT_FRAME_COLUMNS, write_eit_frame
 from .logging_utils import JsonLogger
+from .patterns import ADJACENT, ELECTRODES_PER_RING, OPPOSITE, RING_PAIRS
 from .protocol import SerialBridge
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -64,9 +64,13 @@ def _record_cycle(
     on_frame: Callable[[dict], None] | None,
     mux_settle_ms: float,
     on_environment: Callable[[dict], None] | None,
+    patterns: tuple[str, ...],
 ) -> None:
     cycle = metadata["cycle"]
-    frame_id = (cycle - 1) * 2 * len(frequencies)
+    frames_by_ring_pattern: dict[tuple[int, str], list[RingFrame]] = {
+        (ring, pattern): [] for ring in (1, 2) for pattern in patterns
+    }
+    frame_id = (cycle - 1) * len(frames_by_ring_pattern) * len(frequencies)
 
     def capture_environment(phase: str) -> None:
         values = read_environment(bridge, stop=stop)
@@ -87,17 +91,16 @@ def _record_cycle(
         })
 
     capture_environment("start")
-    frames_by_ring = {1: [], 2: []}
     try:
         for index, frequency in enumerate(frequencies):
             if stop.is_set():
                 raise AcquisitionStopped
             select_admx_frequency(bridge, frequency)
-            for ring, frames in frames_by_ring.items():
-                print(f"[AUTO] Zyklus {cycle} | {frequency:g} kHz | Ring {ring}")
-                frame = measure_adjacent_frame(
-                    bridge, frequency, (ring - 1) * ELECTRODES_PER_RING, index * len(ADJACENT_PAIRS), stop,
-                    mux_settle_ms=mux_settle_ms,
+            for (ring, pattern), frames in frames_by_ring_pattern.items():
+                print(f"[AUTO] Zyklus {cycle} | {frequency:g} kHz | Ring {ring} | {pattern}")
+                frame = measure_ring_frame(
+                    bridge, frequency, (ring - 1) * ELECTRODES_PER_RING, index * len(RING_PAIRS[pattern]), stop,
+                    pattern=pattern, mux_settle_ms=mux_settle_ms,
                 )
                 frames.append(frame)
                 frame_id += 1
@@ -107,7 +110,7 @@ def _record_cycle(
         if not stop.is_set():
             capture_environment("end")
     finally:
-        for ring, frames in frames_by_ring.items():
+        for (ring, pattern), frames in frames_by_ring_pattern.items():
             if not frames:
                 continue
             frame_times = [
@@ -123,13 +126,13 @@ def _record_cycle(
                 **metadata,
                 "ring": ring,
                 "electrodes": "S1-S8" if ring == 1 else "S9-S16",
+                "pattern_id": pattern,
+                "channel_map_id": CHANNEL_MAP_IDS[pattern],
                 "frame_start_elapsed_seconds": frame_times[0]["frame_start_elapsed_seconds"],
                 "frames": frame_times,
             }
-            save_adjacent_run(
-                logger, "autoadj" if ring == 1 else "autoadj2",
-                frames, {"experiment": ring_metadata},
-            )
+            run_name = ("autoadj" if pattern == ADJACENT else "autoopp") + ("2" if ring == 2 else "")
+            save_ring_run(logger, run_name, frames, {"experiment": ring_metadata})
 
 
 def _record_experiment(
@@ -149,6 +152,7 @@ def _record_experiment(
     environment_filename: str | None,
     on_environment: Callable[[dict], None] | None,
     gain_settings: dict | None,
+    patterns: tuple[str, ...],
 ) -> None:
     experiment_start_unix_s = time.time()
     start_monotonic = time.monotonic()
@@ -169,7 +173,7 @@ def _record_experiment(
 
     limit = f"Zyklen={cycle_count}" if cycle_count is not None else f"Dauer={duration_seconds:g} s"
     print(f"[AUTO] {limit}, Pause={wait_seconds:g} s.")
-    print("[AUTO] Pro Frequenz: Ring 1 (S1-S8), dann Ring 2 (S9-S16).")
+    print(f"[AUTO] Pro Frequenz: Ring 1 (S1-S8), dann Ring 2 (S9-S16), je Ring {' → '.join(patterns)}.")
     print("[AUTO] Abbruch jederzeit mit Strg+C.")
 
     try:
@@ -194,6 +198,7 @@ def _record_experiment(
             }
             _record_cycle(
                 bridge, logger, writer, experiment, metadata, frequencies, stop, on_frame, mux_settle_ms, on_environment,
+                patterns,
             )
             if stop.is_set() or cycle == cycle_count:
                 break
@@ -245,8 +250,9 @@ def run_automatic_measurements(
     record_environment: bool = False,
     on_environment: Callable[[dict], None] | None = None,
     gain_settings: dict | None = None,
+    include_opposite: bool = False,
 ) -> Path:
-    """Record both rings at each frequency and export one CSV row per frame."""
+    """Record both rings at each frequency and export one CSV row per pattern and ring."""
     if cycle_count is None and duration_seconds is None:
         duration_seconds = AUTO_DURATION_SECONDS
     if cycle_count is not None and (type(cycle_count) is not int or cycle_count < 1):
@@ -321,5 +327,6 @@ def run_automatic_measurements(
             duration_seconds, wait_seconds, mist_on_after_seconds, stop or Event(), on_frame, settings,
             cycle_count=cycle_count, environment_filename=environment_path.name if environment_path else None,
             on_environment=environment_callback, gain_settings=gain_settings,
+            patterns=(ADJACENT, OPPOSITE) if include_opposite else (ADJACENT,),
         )
     return output_path

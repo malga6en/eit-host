@@ -39,9 +39,13 @@ sweep_vergleich/
 adj_betrag_auswertung/
 analysis_output/
 
-# Local calibration profiles
-calibration_profiles/*
-!calibration_profiles/.gitkeep
+# Calibration profiles
+/calibration_profiles/*
+!/calibration_profiles/.gitkeep
+!/calibration_profiles/*.json
+!/calibration_profiles/old/
+/calibration_profiles/old/*
+!/calibration_profiles/old/*.json
 
 # OS
 .DS_Store

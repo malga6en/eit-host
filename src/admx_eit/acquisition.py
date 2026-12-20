@@ -17,7 +17,9 @@ from .calibration import (
     validate_frequencies,
 )
 from .logging_utils import JsonLogger, extract_environment_values, extract_measurements
-from .patterns import ElectrodeTuple, adjacent_pattern, opposite_pattern
+from .patterns import (
+    ADJACENT, ADJACENT_PAIRS, ELECTRODES_PER_RING, RING_PAIRS, ElectrodeTuple, adjacent_pattern, opposite_pattern,
+)
 from .protocol import SerialBridge
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -32,8 +34,6 @@ CALIBRATION_FREQUENCY_FILE = (
     PROJECT_ROOT / SETTINGS["calibration"]["frequency_file"]
 )
 
-ELECTRODES_PER_RING = 8
-ADJACENT_PAIRS = tuple(adjacent_pattern(ELECTRODES_PER_RING))
 IMPEDANCE_DISPLAY_MODE = 6
 # ESP32 firmware's ADMX_READ_TIMEOUT_MS for commands forwarded over UART.
 ADMX_FORWARD_TIMEOUT_MS = 10_000
@@ -377,12 +377,13 @@ def run_pattern(
         )
 
 @dataclass
-class AdjacentFrame:
+class RingFrame:
     frequency_khz: float
     start_unix_s: float
     duration_s: float
     measurements: list[dict]
     errors: list[dict]
+    pattern: str = ADJACENT
 
 
 @dataclass(frozen=True)
@@ -514,29 +515,31 @@ def measure_single_impedance(
     return complex(*point["samples"][0]["values"])
 
 
-def measure_adjacent_frame(
+def measure_ring_frame(
     bridge: SerialBridge,
     frequency_khz: float,
     electrode_offset: int,
     point_offset: int,
     stop: Event | None = None,
-    *, mux_settle_ms: float = 0.0,
-) -> AdjacentFrame:
+    *, pattern: str = ADJACENT, mux_settle_ms: float = 0.0,
+) -> RingFrame:
     """Acquire one ring at the frequency already selected on the ADMX2001."""
     measurements = []
     errors = []
+    pairs = RING_PAIRS[pattern]
+    index_field = "adj_index" if pattern == ADJACENT else "channel_index"
     started_at = time.time()
     started_monotonic = time.monotonic()
-    for index, electrodes in enumerate(ADJACENT_PAIRS, start=1):
+    for index, electrodes in enumerate(pairs, start=1):
         if stop is not None and stop.is_set():
             raise AcquisitionStopped
         h_cur, l_cur, h_pot, l_pot = (electrode + electrode_offset for electrode in electrodes)
         mux_command = f"el {h_cur} {l_cur} {h_pot} {l_pot}"
-        print(f"[AUTOADJ] ADJ {index}/{len(ADJACENT_PAIRS)} | {mux_command}")
+        print(f"[AUTO] {pattern} {index}/{len(pairs)} | {mux_command}")
         point = {
             "point": point_offset + index,
             "frequency_khz": frequency_khz,
-            "adj_index": index,
+            index_field: index,
             "mux": {
                 "cur_hi": h_cur,
                 "cur_lo": l_cur,
@@ -550,17 +553,17 @@ def measure_adjacent_frame(
         except (TimeoutError, RuntimeError, OverflowError) as exc:
             point["error"] = str(exc)
             errors.append(point)
-            print(f"[AUTOADJ][ERR] {frequency_khz:g} kHz / {mux_command}: {exc}")
+            print(f"[AUTO][ERR] {pattern} / {frequency_khz:g} kHz / {mux_command}: {exc}")
 
-    return AdjacentFrame(
-        frequency_khz, started_at, time.monotonic() - started_monotonic, measurements, errors,
+    return RingFrame(
+        frequency_khz, started_at, time.monotonic() - started_monotonic, measurements, errors, pattern,
     )
 
 
-def save_adjacent_run(
+def save_ring_run(
     logger: JsonLogger,
     pattern_name: str,
-    frames: list[AdjacentFrame],
+    frames: list[RingFrame],
     run_metadata: dict | None,
 ) -> None:
     """Store one ring in the existing multifrequency JSON format."""
@@ -582,7 +585,7 @@ def save_adjacent_run(
     )
 
     print(
-        f"\n[AUTOADJ] {pattern_name} gespeichert: {saved_run_id} "
+        f"\n[AUTO] {pattern_name} gespeichert: {saved_run_id} "
         f"({valid}/{valid + len(errors)} erfolgreich, {len(errors)} Fehler)"
     )
 
@@ -604,9 +607,9 @@ def run_auto_adjacent(
     for index, frequency in enumerate(frequencies):
         print(f"\n[AUTOADJ] {pattern_name}: {frequency:g} kHz")
         bridge.send_admx(f"frequency {format_frequency(frequency)}", timeout=30.0)
-        frames.append(measure_adjacent_frame(bridge, frequency, electrode_offset, index * len(ADJACENT_PAIRS)))
+        frames.append(measure_ring_frame(bridge, frequency, electrode_offset, index * len(ADJACENT_PAIRS)))
     read_environment(bridge)
-    save_adjacent_run(logger, pattern_name, frames, run_metadata)
+    save_ring_run(logger, pattern_name, frames, run_metadata)
 
 
 def run_auto_adjacent2(

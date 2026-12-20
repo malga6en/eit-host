@@ -11,7 +11,8 @@ from tkinter import ttk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-from .acquisition import ADJACENT_PAIRS, ELECTRODES_PER_RING
+from .eit_export import CHANNEL_MAP_IDS
+from .patterns import ADJACENT, ELECTRODES_PER_RING, RING_PAIRS, ElectrodeTuple
 
 RING_COLORS = {1: "#146a80", 2: "#a05723"}
 
@@ -23,6 +24,7 @@ class ViewFrame:
     frequency_hz: float
     time_unix_s: float
     channels: tuple[complex | None, ...]
+    pattern: str = ADJACENT
 
     @classmethod
     def from_row(cls, row: dict) -> ViewFrame:
@@ -34,13 +36,19 @@ class ViewFrame:
             raise ValueError("Ungültiger Ring, Frequenzwert oder Messdauer.")
         if not all(map(isfinite, (frequency, start, duration))):
             raise ValueError("Ungültige Frequenz oder Frame-Zeit.")
+        pattern = row.get("pattern_id") or ADJACENT
+        if pattern not in RING_PAIRS or row.get("channel_map_id") not in (None, "", CHANNEL_MAP_IDS[pattern]):
+            raise ValueError("Unbekanntes EIT-Messmuster oder unpassende Kanalreihenfolge.")
+        count = len(RING_PAIRS[pattern])
+        if (expected := row.get("n_expected_channels")) not in (None, "") and int(expected) != count:
+            raise ValueError("Die Kanalzahl passt nicht zum EIT-Messmuster.")
         channels = []
-        for index in range(1, len(ADJACENT_PAIRS) + 1):
+        for index in range(1, count + 1):
             re = row[f"z_re_{index:02}_ohm"]
             im = row[f"z_im_{index:02}_ohm"]
             value = complex(float(re), float(im)) if re not in ("", None) and im not in ("", None) else None
             channels.append(value if value is not None and isfinite(value.real) and isfinite(value.imag) else None)
-        return cls(ring, int(row["cycle_id"]), frequency, start + duration / 2, tuple(channels))
+        return cls(ring, int(row["cycle_id"]), frequency, start + duration / 2, tuple(channels), pattern)
 
     @property
     def mean_magnitude(self) -> float:
@@ -67,6 +75,7 @@ class RingView(ttk.LabelFrame):
     def __init__(self, parent: ttk.Frame, ring: int):
         super().__init__(parent, text=f"Ring {ring}", padding=(8, 6, 8, 8))
         self.ring = ring
+        self.pairs: tuple[ElectrodeTuple, ...] = ()
         header = ttk.Frame(self)
         header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 3))
         self.diagram = tk.Canvas(header, width=108, height=105, background="#ffffff", highlightthickness=0)
@@ -91,18 +100,13 @@ class RingView(ttk.LabelFrame):
         scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.table.yview)
         scrollbar.grid(row=1, column=1, sticky="ns")
         self.table.configure(yscrollcommand=scrollbar.set)
-        offset = (ring - 1) * ELECTRODES_PER_RING
-        for index, electrodes in enumerate(ADJACENT_PAIRS, start=1):
-            a, b, c, d = (item + offset for item in electrodes)
-            self.table.insert("", "end", iid=str(index), values=(index, f"S{a}–S{b}", f"S{c}–S{d}", "—"))
         self.table.bind("<<TreeviewSelect>>", self.show_electrodes)
-        self.show_electrodes()
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
 
     def show_electrodes(self, _event=None) -> None:
         selected = self.table.selection()
-        current_a, current_b, potential_a, potential_b = ADJACENT_PAIRS[int(selected[0]) - 1 if selected else 0]
+        current_a, current_b, potential_a, potential_b = self.pairs[int(selected[0]) - 1 if selected else 0]
         current_color, potential_color = "#146a80", "#a05723"
         self.diagram.delete("all")
         self.diagram.create_oval(23, 23, 85, 85, outline="#adbdc9")
@@ -120,11 +124,20 @@ class RingView(ttk.LabelFrame):
             label = number + (self.ring - 1) * ELECTRODES_PER_RING
             self.diagram.create_text(54 + 43 * dx, 54 + 43 * dy, text=f"S{label}", fill="#24394d")
 
-    def show(self, frame: ViewFrame | None, metric: str) -> None:
+    def show(self, frame: ViewFrame | None, metric: str, pattern: str) -> None:
+        pairs = RING_PAIRS[pattern]
+        if pairs != self.pairs:
+            self.pairs = pairs
+            self.table.delete(*self.table.get_children())
+            offset = (self.ring - 1) * ELECTRODES_PER_RING
+            for index, electrodes in enumerate(pairs, start=1):
+                a, b, c, d = (item + offset for item in electrodes)
+                self.table.insert("", "end", iid=str(index), values=(index, f"S{a}–S{b}", f"S{c}–S{d}", "—"))
+            self.show_electrodes()
         self.table.heading("value", text=metric)
         if frame is None:
             self.summary.configure(text="Warte auf Messwerte")
-            channels = (None,) * len(ADJACENT_PAIRS)
+            channels = (None,) * len(pairs)
         else:
             channels = frame.channels
             count = sum(value is not None for value in channels)
@@ -145,21 +158,28 @@ class LiveView(ttk.Frame):
     def __init__(self, parent: ttk.Frame):
         super().__init__(parent)
         self.origin: float | None = None
-        self.frames: dict[float, dict[int, ViewFrame]] = {}
-        self.series: dict[float, dict[int, list[tuple[float, float]]]] = {}
+        self.frames: dict[tuple[str, float], dict[int, ViewFrame]] = {}
+        self.series: dict[tuple[str, float], dict[int, list[tuple[float, float]]]] = {}
         self.frequency_by_label: dict[str, float] = {}
         self.frequency = tk.StringVar()
         self.metric = tk.StringVar(value="|Z| [Ω]")
+        self.pattern = tk.StringVar(value=ADJACENT)
 
         selectors = ttk.Frame(self)
         selectors.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        ttk.Label(selectors, text="Anzeigefrequenz [kHz]").pack(side="left")
-        self.frequency_box = ttk.Combobox(selectors, textvariable=self.frequency, width=11, state="readonly")
-        self.frequency_box.pack(side="left", padx=(5, 14))
+        ttk.Label(selectors, text="kHz").pack(side="left")
+        self.frequency_box = ttk.Combobox(selectors, textvariable=self.frequency, width=8, state="readonly")
+        self.frequency_box.pack(side="left", padx=(5, 8))
         self.frequency_box.bind("<<ComboboxSelected>>", self.redraw)
+        ttk.Label(selectors, text="Muster").pack(side="left")
+        self.pattern_box = ttk.Combobox(
+            selectors, textvariable=self.pattern, values=(ADJACENT,), width=9, state="readonly",
+        )
+        self.pattern_box.pack(side="left", padx=(5, 8))
+        self.pattern_box.bind("<<ComboboxSelected>>", self.redraw)
         metric_box = ttk.Combobox(
             selectors, textvariable=self.metric, values=("|Z| [Ω]", "Re(Z) [Ω]", "Im(Z) [Ω]", "Phase [°]"),
-            width=11, state="readonly",
+            width=10, state="readonly",
         )
         metric_box.pack(side="left")
         metric_box.bind("<<ComboboxSelected>>", self.redraw)
@@ -184,13 +204,15 @@ class LiveView(ttk.Frame):
         self.rowconfigure(2, weight=1)
         self.redraw()
 
-    def reset(self, frequencies_hz=()) -> None:
+    def reset(self, frequencies_hz=(), *, patterns=(ADJACENT,)) -> None:
         self.origin = None
         self.frames.clear()
         self.series.clear()
         self.frequency_by_label.clear()
         self._set_frequencies(frequencies_hz)
         self.frequency.set(next(iter(self.frequency_by_label), ""))
+        self.pattern_box.configure(values=patterns)
+        self.pattern.set(patterns[0])
         self.redraw()
 
     def _set_frequencies(self, frequencies_hz) -> None:
@@ -203,21 +225,23 @@ class LiveView(ttk.Frame):
             self._set_frequencies((frame.frequency_hz,))
         if self.origin is None:
             self.origin = frame.time_unix_s
-        self.frames.setdefault(frame.frequency_hz, {})[frame.ring] = frame
-        self.series.setdefault(frame.frequency_hz, {}).setdefault(frame.ring, []).append(
+        key = (frame.pattern, frame.frequency_hz)
+        self.frames.setdefault(key, {})[frame.ring] = frame
+        self.series.setdefault(key, {}).setdefault(frame.ring, []).append(
             (frame.time_unix_s - self.origin, frame.mean_magnitude)
         )
         if not self.frequency.get():
             self.frequency.set(next(iter(self.frequency_by_label)))
-        if redraw and self.frequency_by_label.get(self.frequency.get()) == frame.frequency_hz:
+        if redraw and key == (self.pattern.get(), self.frequency_by_label.get(self.frequency.get())):
             self.redraw()
 
     def redraw(self, _event=None) -> None:
-        frequency = self.frequency_by_label.get(self.frequency.get())
-        frames = self.frames.get(frequency, {})
-        values = self.series.get(frequency, {})
+        pattern = self.pattern.get()
+        key = (pattern, self.frequency_by_label.get(self.frequency.get()))
+        frames = self.frames.get(key, {})
+        values = self.series.get(key, {})
         for ring, view in self.rings.items():
-            view.show(frames.get(ring), self.metric.get())
+            view.show(frames.get(ring), self.metric.get(), pattern)
             points = values.get(ring, ())
             x, y = zip(*points) if points else ([], [])
             self.lines[ring].set_data(x, y)

@@ -237,7 +237,7 @@ Start the laboratory interface from the project directory with the existing Pyth
 .\.venv\Scripts\python.exe -m admx_eit.gui
 ```
 
-To check Tcl/Tk on Windows, run `.\.venv\Scripts\python.exe -m tkinter`. If you use profile-based gain, copy the calibration JSON for the instrument into `calibration_profiles/` or select it from the GUI.
+To check Tcl/Tk on Windows, run `.\.venv\Scripts\python.exe -m tkinter`. For profile-based gain, use the calibration JSON for your instrument. The repository includes `calibration_profiles/260911.json` for the lab setup. The earlier profiles in `calibration_profiles/old/` are available through **Datei wählen**. Automatic profile selection searches the top-level `calibration_profiles/` directory.
 
 1. Select the COM port and connect.
 2. Select **Gain im Versuch** in **Kalibrierung**. When loading a profile manually, select its JSON file and click **Profil in ADMX laden**. Check the displayed gain and frequency coverage.
@@ -245,6 +245,8 @@ To check Tcl/Tk on Windows, run `.\.venv\Scripts\python.exe -m tkinter`. If you 
 4. Click **Versuch starten**. Select the display frequency to see the two ring tables and the mean impedance magnitude over time. **Stopp** ends acquisition between measurement points. Completed frames remain saved.
 
 The GUI uses the same EIT CSV and JSON as the terminal. **EIT-CSV ansehen** opens earlier data without a connected instrument. Tkinter is included in typical Windows Python installations, and Matplotlib is already a project dependency.
+
+The default experiment mode uses Adjacent. Enable **Adjacent + Opposite messen** in **Versuch** to measure Ring 1 Adjacent, Ring 1 Opposite, Ring 2 Adjacent and Ring 2 Opposite at each frequency. Use **Muster** in the measurement view to select the pattern during acquisition or CSV replay. The CSV stores a separate row for each frame with its own start time and channel map. Adjacent uses 40 channels per ring. Opposite uses 16 and leaves impedance columns 17–40 empty.
 
 - **Geräteeinstellung** uses the gain state already active on the ADMX. Use **Gain V / I → Setzen** to select a fixed gain manually.
 - **Profil-Automatik** uses the selected profile or the only compatible JSON in `calibration_profiles/`. It checks coverage for each requested frequency, sets a shared fixed gain and transfers the coefficients if that profile has yet to be loaded during this connection. If several gains cover the list, it uses the lowest current gain and then the lowest voltage gain.

@@ -51,6 +51,7 @@ from .experiment import (
 from .gui_live import LiveView, ViewFrame, read_frames
 from .logging_utils import JsonLogger
 from .merge_data import DEFAULT_LAB_COLUMNS, merge_csv
+from .patterns import ADJACENT, OPPOSITE
 from .protocol import SerialBridge, SerialConfig
 
 
@@ -110,6 +111,7 @@ class ExperimentWindow:
         self.cycle_target: int | None = None
         self.pause = tk.StringVar(value=f"{AUTO_WAIT_SECONDS:g}")
         self.record_environment = tk.BooleanVar(value=False)
+        self.include_opposite = tk.BooleanVar(value=False)
         self.environment_status = tk.StringVar()
         self.frequency_text = tk.StringVar()
         self.output = tk.StringVar(value=str(AUTO_FRAME_OUTPUT_DIRECTORY))
@@ -286,6 +288,10 @@ class ExperimentWindow:
         self.environment_check.pack(side="left")
         self.environment_button = ttk.Button(sensors, text="Sensoren prüfen", command=self.check_environment)
         self.environment_button.pack(side="right", padx=(4, 0))
+        self.opposite_check = ttk.Checkbutton(
+            fields, text="Adjacent + Opposite messen", variable=self.include_opposite,
+        )
+        self.opposite_check.grid(row=10, column=0, columnspan=3, sticky="w", pady=(5, 0))
 
         actions = ttk.Frame(sidebar, padding=(8, 6))
         actions.grid(row=1, column=0, columnspan=2, sticky="ew")
@@ -723,13 +729,15 @@ class ExperimentWindow:
         directory = Path(self.output.get())
         loaded_profile = self.loaded_profile
         record_environment = self.record_environment.get()
+        include_opposite = self.include_opposite.get()
         if (directory / f"eit_{experiment_id}.csv").exists() or (
             record_environment and (directory / f"env_{experiment_id}.csv").exists()
         ):
             self.status.set("Die Versuchs-ID ist für diesen CSV-Ordner bereits vergeben. Wähle eine neue ID.")
             return
 
-        self.live.reset((f * 1000 for f in frequencies))
+        patterns = (ADJACENT, OPPOSITE) if include_opposite else (ADJACENT,)
+        self.live.reset((f * 1000 for f in frequencies), patterns=patterns)
         self.tabs.select(self.live)
         self.frame_status.set("")
         self.environment_status.set("")
@@ -753,7 +761,7 @@ class ExperimentWindow:
                 stop=self.stop_requested, on_frame=lambda row: self.events.put(("frame", ViewFrame.from_row(row))),
                 settings=settings, cycle_count=cycles, record_environment=record_environment,
                 on_environment=(lambda row: self.events.put(("environment", row))) if record_environment else None,
-                gain_settings=gain_settings,
+                gain_settings=gain_settings, include_opposite=include_opposite,
             )
 
         self.run_job("experiment", f"Bereite Messung vor · {experiment_id}", action)
@@ -832,7 +840,7 @@ class ExperimentWindow:
                 cycle = str(frame.cycle) if self.cycle_target is None else f"{frame.cycle}/{self.cycle_target}"
                 self.frame_status.set(
                     f"Letzter Frame · Zyklus {cycle} · {frame.frequency_hz / 1000:g} kHz "
-                    f"· Ring {frame.ring} · {valid}/{len(frame.channels)} gültig"
+                    f"· Ring {frame.ring} · {frame.pattern} · {valid}/{len(frame.channels)} gültig"
                 )
             elif event == "environment":
                 row = args[0]
@@ -895,7 +903,10 @@ class ExperimentWindow:
                 self.status.set("Einzelmessung abgeschlossen.")
         elif name == "replay":
             path, frames = result
-            self.live.reset(dict.fromkeys(frame.frequency_hz for frame in frames))
+            self.live.reset(
+                dict.fromkeys(frame.frequency_hz for frame in frames),
+                patterns=tuple(dict.fromkeys(frame.pattern for frame in frames)),
+            )
             for frame in frames:
                 self.live.append(frame, redraw=False)
             self.live.redraw()
@@ -925,6 +936,7 @@ class ExperimentWindow:
             self.output_button: idle,
             self.run_limit_box: idle,
             self.environment_check: idle,
+            self.opposite_check: idle,
             self.environment_button: idle and connected,
             self.start_button: idle and connected,
             self.stop_button: self.job in {"experiment", "single"} and not self.stop_requested.is_set(),

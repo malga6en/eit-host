@@ -4,6 +4,9 @@ from typing import Iterator, Tuple
 
 
 ElectrodeTuple = Tuple[int, int, int, int]
+ELECTRODES_PER_RING = 8
+ADJACENT = "Adjacent"
+OPPOSITE = "Opposite"
 
 
 def _next_electrode(e: int, n: int) -> int:
@@ -56,3 +59,10 @@ def opposite_pattern(n: int = 16) -> Iterator[ElectrodeTuple]:
             pot_lo_2 = _next_electrode(pot_hi_2, n)
             if len({cur_hi, cur_lo, pot_hi_2, pot_lo_2}) == 4:
                 yield cur_hi, cur_lo, pot_hi_2, pot_lo_2
+
+
+ADJACENT_PAIRS = tuple(adjacent_pattern(ELECTRODES_PER_RING))
+RING_PAIRS = {
+    ADJACENT: ADJACENT_PAIRS,
+    OPPOSITE: tuple(opposite_pattern(ELECTRODES_PER_RING)),
+}
