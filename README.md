@@ -153,7 +153,10 @@ Example:
   },
   "auto": {
     "duration_seconds": 3600,
-    "wait_seconds": 20
+    "wait_seconds": 20,
+    "mist_on_after_seconds": null,
+    "frequency_file": "config/eit_frequencies.json",
+    "frame_output_directory": "data/eit_frames"
   },
   "serial": {
     "baud": 115200,
@@ -216,6 +219,8 @@ corresponds to one hour.
 
 Waiting time between complete automatic measurement cycles.
 
+`frequency_file` points to a JSON list of the frequencies for `auto`, in kHz and in measurement order. If omitted, `auto` uses the calibration frequency file. `frame_output_directory` controls where the EIT CSV files are saved. Set `mist_on_after_seconds` to a number to control the ESP32 nebulizer or to `null` to use EIT independently of the nebulizer.
+
 ### Serial settings
 
 Default serial communication settings:
@@ -224,6 +229,39 @@ Default serial communication settings:
 "baud": 115200,
 "timeout": 0.05
 ```
+
+## Laboratory GUI
+
+Start the laboratory interface from the project directory with the existing Python environment.
+
+```powershell
+.\.venv\Scripts\python.exe -m admx_eit.gui
+```
+
+On a fresh Windows checkout, create the environment with `py -m venv .venv` and install the project with `.\.venv\Scripts\python.exe -m pip install -e .`. If you use profile-based gain, copy the calibration JSON for the instrument into `calibration_profiles/` or select it from the GUI.
+
+1. Select the COM port and connect.
+2. Select **Gain im Versuch** in **Kalibrierung**. When loading a profile manually, select its JSON file and click **Profil in ADMX laden**. Check the displayed gain and frequency coverage.
+3. Enter the experiment ID, fill ID and analyte. Choose **Dauer [s]** or **Zyklen**, set the cycle pause, and enter the frequencies in kHz or open a frequency JSON list. In **Zyklen** mode, entering 10 measures the full frequency list with both rings exactly ten times unless you stop the run.
+4. Click **Versuch starten**. Select the display frequency to see the two ring tables and the mean impedance magnitude over time. **Stopp** ends acquisition between measurement points. Completed frames remain saved.
+
+The GUI uses the same EIT CSV and JSON as the terminal. **EIT-CSV ansehen** opens earlier data without a connected instrument. Tkinter is included in typical Windows Python installations, and Matplotlib is already a project dependency.
+
+- **Geräteeinstellung** uses the gain state already active on the ADMX. Use **Gain V / I → Setzen** to select a fixed gain manually.
+- **Profil-Automatik** uses the selected profile or the only compatible JSON in `calibration_profiles/`. It checks coverage for each requested frequency, sets a shared fixed gain and transfers the coefficients if that profile has yet to be loaded during this connection. If several gains cover the list, it uses the lowest current gain and then the lowest voltage gain.
+- **ADMX-Autorange** enables the instrument's automatic range selection at experiment start. It uses the coefficients already on the ADMX. The gain reported at the start can change during the run, and calibrated autorange requires all seven supported gain combinations at the selected frequencies. A new calibration requires the reference standards described in the [ADMX2001B calibration guide](https://developer.analog.com/docs/system-level/solutions/reference-designs/admx2001_ebz/eval-admx2001_demo/#calibration-procedure).
+
+GUI experiment JSON logs record the selected mode, the starting gain, the loaded profile and its verified coverage under `metadata.experiment.gain_settings`. The active gain setting stays on the device and also applies to subsequent single measurements.
+
+**Sensoren prüfen** reads the connected ESP32 temperature and relative-humidity sensors and shows the values in the header. Enable **Temp. und Feuchte speichern** for standalone experiments. The GUI logs a reading at the start and end of each cycle in `env_<experiment_id>.csv`, next to the EIT CSV. The file includes the experiment and fill IDs, cycle, phase, host timestamps, temperature in °C, relative humidity in percent and reading status. Missing sensor values have empty cells and the status `unavailable`.
+
+**Abgleich** combines a saved EIT CSV with a LabControl CSV or TSV and an optional environment CSV. Select the input files, adjust the LabControl columns if needed, and choose **Zusammenführen und speichern**. Each output row retains one EIT frame. LabControl values are the medians of the samples in that frame's time window. A positive offset shifts the LabControl timestamps later. The same workflow is available through `python -m admx_eit.merge_data --help`.
+
+Open **Einzelmessung** to measure a single electrode configuration. Choose a frequency in kHz and the high and low electrodes for the current and voltage pairs. Select **Einzelmessung starten** to apply those settings and display the magnitude, real part and imaginary part in ohms. The result appears in the tab for immediate inspection.
+
+**Messparameter** applies to both experiments and single measurements. Enter optional ADMX amplitude in peak volts (`magnitude`) and ADMX settling delay in milliseconds (`mdelay`). Blank fields use the values already on the instrument. Set samples per reading (`average`) and an optional host delay after each confirmed electrode switch. The **Zykluspause** in **Versuch** is the pause after a complete pass through both rings and the selected frequencies. The current ESP32 firmware allows 10 seconds for an ADMX command to finish, including measurement time.
+
+At measurement start the GUI checks the replies to the selected ADMX settings. Experiment JSON logs record the confirmed values under `metadata.experiment.measurement_settings`, with `null` for amplitude or ADMX delay when left to the instrument. See the [Analog Devices ADMX2001B user guide](https://developer.analog.com/docs/system-level/solutions/reference-designs/admx2001_ebz/eval-admx2001_demo/) for the commands and timing sequence.
 
 ## Starting the Host
 
@@ -381,62 +419,21 @@ The resulting measurements are stored as a single frequency-dependent run.
 
 ## Automatic Measurement
 
-Start an automatic experiment using:
+Launch the terminal with a shared experiment ID if you want to pair the export with LabControl. You can also record a fill ID and an analyte.
 
-```text
-auto
+```powershell
+python -m admx_eit.terminal --experiment-id SAFE_001 --fill-id F001 --analyte Ethylacetat
 ```
 
-The experiment duration and waiting time are read from:
+Enter `auto` to use the duration, pause and nebulizer settings from `config/settings.json`. Use `auto 2100 0` for a 35-minute EIT run without nebulizer commands, or `auto 2100 0 300` to enable the nebulizer after the first complete cycle at or after 300 seconds. The terminal prints the generated experiment ID when you omit `--experiment-id`. Use a new ID for each acquisition.
 
-```text
-config/settings.json
-```
+For each frequency in `config/eit_frequencies.json`, the host selects the frequency once, measures Ring 1 (S1–S8) and then Ring 2 (S9–S16). Each ring uses 40 Adjacent channels. The host repeats the list after the configured pause. A full cycle can extend past the requested duration, and `Ctrl+C` can stop acquisition at any time.
 
-The automatic sequence is:
+Each completed ring-frequency frame is written to `data/eit_frames/eit_<experiment_id>.csv`. The CSV uses commas as delimiters, a decimal point and one header row. The impedance columns contain the signed real and imaginary values in ohms. Failed channels have blank cells and are excluded from `n_valid_channels`. The existing JSON log still groups the measurements by ring and cycle, with per-frequency frame times and request/response timestamps for individual points.
 
-```text
-Frequency Sweep Ring 1
-        |
-        v
-Frequency Sweep Ring 2
-        |
-        v
-Disable Sweep Mode
-        |
-        v
-Adjacent Measurement Ring 1
-        |
-        v
-Adjacent Measurement Ring 2
-        |
-        v
-Wait
-        |
-        v
-Next Cycle
-```
+The CSV reserves `fet_sensor_1_value` and `fet_sensor_2_value` before the impedance columns. The host leaves both fields blank until FET capture is available.
 
-The current sweep electrode configurations are:
-
-```text
-Ring 1: electrodes 1 and 5
-Ring 2: electrodes 9 and 13
-```
-
-The normal adjacent measurements are currently configured at:
-
-```text
-8500 kHz
-```
-
-The automatic experiment can be stopped using:
-
-```text
-Ctrl+C
-```
-
-A complete measurement cycle is allowed to finish before the total experiment duration is evaluated.
+Use the shared `experiment_id` and compare the interval `frame_start_unix_s` through `frame_start_unix_s + frame_duration_s` against LabControl's `LABCONTROL.local_time`. Check the time offset between the recording systems with a shared event before merging the logs.
 
 ## Calibration
 
@@ -498,11 +495,11 @@ run_id
 pattern
 measurement_mode
 start_timestamp
-start_env
 end_timestamp
-end_env
 measurements
 ```
+
+The host displays the ESP32 temperature and humidity readings during measurement. For standalone tests the GUI can record them in a companion environment CSV. For tests on the LabControl rig, use the LabControl measurements for the merged process data.
 
 Each EIT measurement point can additionally contain its MUX configuration:
 

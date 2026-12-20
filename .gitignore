@@ -9,13 +9,30 @@ venv/
 .vscode/
 .idea/
 
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+config/*.local.json
+
 # Measurement data
 data/*
 !data/.gitkeep
 messungen*.json
+messungen*.json.lock
+messungen*.json.tmp
+messungen*.json.pending.jsonl
 *.csv
+*.tsv
+
+# Local research material
+/background_info/
+/logbuch.txt
+/docs/research.md
+/docs/konzept-eit-host-gui.md
 
 # Generated analysis
+/outputs/
 *.npy
 eit_auswertung/
 sweep_vergleich/

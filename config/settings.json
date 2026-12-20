@@ -11,7 +11,10 @@
 
   "auto": {
     "duration_seconds": 60,
-    "wait_seconds": 5
+    "wait_seconds": 5,
+    "mist_on_after_seconds": null,
+    "frequency_file": "config/eit_frequencies.json",
+    "frame_output_directory": "data/eit_frames"
   },
 
   "serial": {

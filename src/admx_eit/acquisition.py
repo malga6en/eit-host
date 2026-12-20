@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import re
 import time
+from dataclasses import dataclass, replace
 from datetime import datetime
+from math import isclose, isfinite
 from pathlib import Path
+from threading import TIMEOUT_MAX, Event
 import json
 
-from .calibration import CALIBRATION_FREQUENCY_FILE, format_frequency, load_calibration_frequencies
+from .calibration import (
+    CALIBRATION_FREQUENCY_FILE,
+    format_frequency,
+    load_calibration_frequencies,
+    select_admx_frequency,
+    validate_frequencies,
+)
 from .logging_utils import JsonLogger, extract_environment_values, extract_measurements
-from .patterns import adjacent_pattern, opposite_pattern
+from .patterns import ElectrodeTuple, adjacent_pattern, opposite_pattern
 from .protocol import SerialBridge
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -22,25 +32,44 @@ CALIBRATION_FREQUENCY_FILE = (
     PROJECT_ROOT / SETTINGS["calibration"]["frequency_file"]
 )
 
-def read_environment(bridge: SerialBridge) -> tuple[float, float] | None:
+ELECTRODES_PER_RING = 8
+ADJACENT_PAIRS = tuple(adjacent_pattern(ELECTRODES_PER_RING))
+IMPEDANCE_DISPLAY_MODE = 6
+# ESP32 firmware's ADMX_READ_TIMEOUT_MS for commands forwarded over UART.
+ADMX_FORWARD_TIMEOUT_MS = 10_000
+
+def read_environment(bridge: SerialBridge, *, stop: Event | None = None) -> tuple[float, float] | None:
     for attempt in range(3):
+        if stop is not None and stop.is_set():
+            return None
         try:
             raw = bridge.send_and_wait_for(
                 "env",
-                markers=("ENV ", "ENV ERR"),
+                markers=("ENV ",),
                 timeout=5.0,
+                complete_line=True,
             )
         except TimeoutError as exc:
             print(f"[WARN] ENV Timeout: {exc}")
             raw = ""
 
         env = extract_environment_values(raw)
-        if env is not None:
-            print(f"[ENV] T={env[0]:.2f} RH={env[1]:.2f}")
-            return env
+        if env is not None and all(isfinite(value) for value in env):
+            temperature, humidity = env
+            # The ESP32 conversion at zero temperature input is -66.875 °C.
+            if temperature <= -66.875:
+                print(f"[WARN] ENV: Temperatursignal am ADC-Minimum ({temperature:.2f} °C).")
+                return None
+            if 0 <= humidity <= 100:
+                print(f"[ENV] T={temperature:.2f} RH={humidity:.2f}")
+                return env
 
         print(f"[WARN] Keine ENV Werte gefunden. Versuch {attempt + 1}/3")
-        time.sleep(0.3)
+        if attempt < 2:
+            if stop is None:
+                time.sleep(0.3)
+            elif stop.wait(0.3):
+                return None
 
     return None
 
@@ -95,9 +124,7 @@ def run_save(
         pattern=pattern,
         measurement_mode=measurement_mode,
         start_timestamp=start_timestamp,
-        start_env=None,
         end_timestamp=end_timestamp,
-        end_env=None,
         measurements=measurements,
     )
 
@@ -178,9 +205,7 @@ def run_frequency_list_measurement(
         pattern="frequency_list",
         measurement_mode="sweep",
         start_timestamp=start_timestamp,
-        start_env=None,
         end_timestamp=end_timestamp,
-        end_env=None,
         measurements=[measurement],
     )
 
@@ -216,7 +241,7 @@ def run_pattern(
         return
 
     start_timestamp = datetime.now().isoformat(timespec="seconds")
-    start_env = read_environment(bridge)
+    read_environment(bridge)
 
     time.sleep(0.2)
 
@@ -331,7 +356,7 @@ def run_pattern(
     # 5. Umgebungsdaten am Ende
     # -------------------------------------------------------------
     end_timestamp = datetime.now().isoformat(timespec="seconds")
-    end_env = read_environment(bridge)
+    read_environment(bridge)
 
     time.sleep(0.2)
 
@@ -343,15 +368,224 @@ def run_pattern(
             pattern=name,
             measurement_mode=measurement_mode,
             start_timestamp=start_timestamp,
-            start_env=start_env,
             end_timestamp=end_timestamp,
-            end_env=end_env,
             measurements=measurements,
         )
 
         print(
             f"[DONE] {name} gespeichert: {saved_run_id}"
         )
+
+@dataclass
+class AdjacentFrame:
+    frequency_khz: float
+    start_unix_s: float
+    duration_s: float
+    measurements: list[dict]
+    errors: list[dict]
+
+
+@dataclass(frozen=True)
+class MeasurementSettings:
+    magnitude_vpk: float | None = None
+    average: int = 10
+    admx_delay_ms: float | None = None
+    mux_settle_ms: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.magnitude_vpk is not None and not 0.15 <= self.magnitude_vpk <= 2.25:
+            raise ValueError("Amplitude muss zwischen 0,15 und 2,25 V Spitze liegen.")
+        if type(self.average) is not int or not 1 <= self.average <= 65536:
+            raise ValueError("Mittelung muss eine ganze Zahl zwischen 1 und 65536 sein.")
+        if self.admx_delay_ms is not None and not 0 <= self.admx_delay_ms <= ADMX_FORWARD_TIMEOUT_MS - 0.0001:
+            raise ValueError(f"ADMX-Einschwingzeit muss von 0 bis unter {ADMX_FORWARD_TIMEOUT_MS:g} ms reichen.")
+        if not isfinite(self.mux_settle_ms) or not 0 <= self.mux_settle_ms / 1000 < TIMEOUT_MAX:
+            raise ValueError("MUX-Wartezeit liegt außerhalb des unterstützten Zeitbereichs.")
+
+
+class AcquisitionStopped(Exception):
+    """A cooperative stop between measurement points."""
+
+
+def configure_adjacent_measurements(bridge: SerialBridge) -> None:
+    for command in ("average 10", "count 1"):
+        bridge.send_admx(command, timeout=30.0)
+
+
+def _set_measurement_parameter(bridge: SerialBridge, command: str, label: bytes, value: int | float) -> float:
+    argument = str(value) if isinstance(value, int) else f"{value:.4f}".rstrip("0").rstrip(".")
+    reply = bridge.send_admx(f"{command} {argument}", timeout=30.0)
+    assignment = re.search(
+        rb"^[ \t]*(?:" + label + rb")[ \t]*(?:=|:)[ \t]*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)(?=\s|$)",
+        reply,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if assignment is not None:
+        confirmed = float(assignment[1])
+        if isclose(confirmed, float(argument), rel_tol=6e-8, abs_tol=0.00005):
+            return confirmed
+    response = reply.decode("utf-8", errors="replace").replace("ADMX2001>", "")
+    response = " ".join(response.split())[:180]
+    raise RuntimeError(f"ADMX2001 hat {command} {argument} nicht bestätigt. {response}")
+
+
+def configure_impedance_measurements(
+    bridge: SerialBridge, settings: MeasurementSettings | None = None,
+) -> MeasurementSettings | None:
+    reply = bridge.send_admx(f"display {IMPEDANCE_DISPLAY_MODE}", timeout=30.0)
+    model = re.search(rb"Measurement model\s*:\s*(\d+)\b", reply, re.IGNORECASE)
+    if model is None or int(model[1]) != IMPEDANCE_DISPLAY_MODE:
+        raise RuntimeError(f"ADMX2001 hat den Impedanzmodus (display {IMPEDANCE_DISPLAY_MODE}) nicht bestätigt.")
+    if settings is None:
+        configure_adjacent_measurements(bridge)
+        return None
+    magnitude = settings.magnitude_vpk
+    if magnitude is not None:
+        magnitude = _set_measurement_parameter(bridge, "magnitude", rb"magnitude", magnitude)
+    _set_measurement_parameter(bridge, "average", rb"average", settings.average)
+    admx_delay = settings.admx_delay_ms
+    if admx_delay is not None:
+        admx_delay = _set_measurement_parameter(
+            bridge, "mdelay", rb"mdelay|meas(?:ure(?:ment)?)?[ _-]*delay", admx_delay,
+        )
+    _set_measurement_parameter(bridge, "count", rb"sample[ _-]*count|count", 1)
+    return replace(settings, magnitude_vpk=magnitude, admx_delay_ms=admx_delay)
+
+
+def _measure_impedance_point(
+    bridge: SerialBridge, point: dict, *, require_single_sample: bool = False,
+    mux_settle_ms: float = 0.0, stop: Event | None = None,
+) -> None:
+    mux = point["mux"]
+    h_cur, l_cur = mux["cur_hi"], mux["cur_lo"]
+    h_pot, l_pot = mux["pot_hi"], mux["pot_lo"]
+    expected = f"EL HCUR=S{h_cur} LCUR=S{l_cur} HPOT=S{h_pot} LPOT=S{l_pot}"
+    mux_response = bridge.send_and_wait_for(
+        f"el {h_cur} {l_cur} {h_pot} {l_pot}",
+        markers=(expected + "\r\n", "ERR"),
+        timeout=2.0,
+    )
+    if "ERR" in mux_response or expected not in mux_response.splitlines():
+        raise RuntimeError(f"MUX-Schaltung nicht bestätigt: {mux_response.strip()}")
+
+    if stop is not None:
+        if stop.wait(mux_settle_ms / 1000):
+            raise AcquisitionStopped
+    elif mux_settle_ms:
+        time.sleep(mux_settle_ms / 1000)
+
+    point["request_unix_s"] = time.time()
+    try:
+        raw = bridge.send_admx("z", timeout=30.0)
+    finally:
+        point["response_unix_s"] = time.time()
+    response = raw.decode("utf-8", errors="replace")
+    samples = extract_measurements(response, mode="normal")
+    if not samples or not all(isfinite(value) for value in samples[0]["values"]):
+        point["admx_response"] = response.strip()[:500]
+        raise RuntimeError("Kein gültiger Messwert in der ADMX-Antwort.")
+    if require_single_sample and (len(samples) != 1 or samples[0]["index"] != 0):
+        raise RuntimeError("ADMX2001 hat keine einzelne Impedanzmessung bestätigt.")
+    frequency_hz = point["frequency_khz"] * 1000.0
+    point["frequency"] = frequency_hz
+    point["samples"] = [{"frequency": frequency_hz, "values": samples[0]["values"]}]
+
+
+def measure_single_impedance(
+    bridge: SerialBridge, frequency_khz: float, electrodes: ElectrodeTuple,
+    *, settings: MeasurementSettings | None = None, stop: Event | None = None,
+) -> complex:
+    """Apply an explicit multiplexer setting and measure one complex impedance."""
+    frequency_khz, = validate_frequencies([frequency_khz])
+    if any(type(electrode) is not int or not 1 <= electrode <= 2 * ELECTRODES_PER_RING for electrode in electrodes):
+        raise ValueError(f"Elektroden zwischen S1 und S{2 * ELECTRODES_PER_RING} wählen.")
+    h_cur, l_cur, h_pot, l_pot = electrodes
+    point = {
+        "frequency_khz": frequency_khz,
+        "mux": {"cur_hi": h_cur, "cur_lo": l_cur, "pot_hi": h_pot, "pot_lo": l_pot},
+    }
+    configure_impedance_measurements(bridge, settings)
+    select_admx_frequency(bridge, frequency_khz)
+    if stop is not None and stop.is_set():
+        raise AcquisitionStopped
+    _measure_impedance_point(
+        bridge, point, require_single_sample=True, mux_settle_ms=settings.mux_settle_ms if settings else 0.0, stop=stop,
+    )
+    return complex(*point["samples"][0]["values"])
+
+
+def measure_adjacent_frame(
+    bridge: SerialBridge,
+    frequency_khz: float,
+    electrode_offset: int,
+    point_offset: int,
+    stop: Event | None = None,
+    *, mux_settle_ms: float = 0.0,
+) -> AdjacentFrame:
+    """Acquire one ring at the frequency already selected on the ADMX2001."""
+    measurements = []
+    errors = []
+    started_at = time.time()
+    started_monotonic = time.monotonic()
+    for index, electrodes in enumerate(ADJACENT_PAIRS, start=1):
+        if stop is not None and stop.is_set():
+            raise AcquisitionStopped
+        h_cur, l_cur, h_pot, l_pot = (electrode + electrode_offset for electrode in electrodes)
+        mux_command = f"el {h_cur} {l_cur} {h_pot} {l_pot}"
+        print(f"[AUTOADJ] ADJ {index}/{len(ADJACENT_PAIRS)} | {mux_command}")
+        point = {
+            "point": point_offset + index,
+            "frequency_khz": frequency_khz,
+            "adj_index": index,
+            "mux": {
+                "cur_hi": h_cur,
+                "cur_lo": l_cur,
+                "pot_hi": h_pot,
+                "pot_lo": l_pot,
+            },
+        }
+        try:
+            _measure_impedance_point(bridge, point, mux_settle_ms=mux_settle_ms, stop=stop)
+            measurements.append(point)
+        except (TimeoutError, RuntimeError, OverflowError) as exc:
+            point["error"] = str(exc)
+            errors.append(point)
+            print(f"[AUTOADJ][ERR] {frequency_khz:g} kHz / {mux_command}: {exc}")
+
+    return AdjacentFrame(
+        frequency_khz, started_at, time.monotonic() - started_monotonic, measurements, errors,
+    )
+
+
+def save_adjacent_run(
+    logger: JsonLogger,
+    pattern_name: str,
+    frames: list[AdjacentFrame],
+    run_metadata: dict | None,
+) -> None:
+    """Store one ring in the existing multifrequency JSON format."""
+    start = frames[0].start_unix_s
+    end = frames[-1].start_unix_s + frames[-1].duration_s
+    measurements = [point for frame in frames for point in frame.measurements]
+    errors = [point for frame in frames for point in frame.errors]
+    valid = len(measurements)
+    if errors:
+        measurements.append({"point": valid + len(errors) + 1, "errors": errors, "samples": []})
+
+    saved_run_id = logger.write_run(
+        pattern=pattern_name,
+        measurement_mode="sweep",
+        start_timestamp=datetime.fromtimestamp(start).isoformat(timespec="seconds"),
+        end_timestamp=datetime.fromtimestamp(end).isoformat(timespec="seconds"),
+        measurements=measurements,
+        metadata=run_metadata,
+    )
+
+    print(
+        f"\n[AUTOADJ] {pattern_name} gespeichert: {saved_run_id} "
+        f"({valid}/{valid + len(errors)} erfolgreich, {len(errors)} Fehler)"
+    )
+
 
 def run_auto_adjacent(
     bridge: SerialBridge,
@@ -361,136 +595,18 @@ def run_auto_adjacent(
     electrode_offset: int = 0,
     pattern_name: str = "autoadj",
 ) -> None:
-    """Run the full 8-electrode adjacent EIT pattern at every configured frequency.
-
-    electrode_offset=0 measures S1..S8 (ring 1).
-    electrode_offset=8 measures S9..S16 (ring 2).
-    """
+    """Run the configured frequency list for one ring."""
     frequencies = load_calibration_frequencies(frequency_file)
-    start_timestamp = datetime.now().isoformat(timespec="seconds")
-    start_env = read_environment(bridge)
-    measurements = []
-    errors = []
-    point = 0
-
-    base_pairs = list(adjacent_pattern(8))
-    pairs = [tuple(e + electrode_offset for e in pair) for pair in base_pairs]
-    total = len(frequencies) * len(pairs)
-
-    print(
-        f"[AUTOADJ] {pattern_name}: Starte {len(frequencies)} Frequenzen x "
-        f"{len(pairs)} ADJ-Konfigurationen = {total} Messungen."
-    )
+    read_environment(bridge)
     print(f"[AUTOADJ] Frequenzdatei: {frequency_file}")
-
-    for command in ("average 10", "count 1"):
-        print(f"[AUTOADJ] {command}")
-        bridge.send_admx(command, timeout=30.0)
-
-    for frequency_index, frequency in enumerate(frequencies, start=1):
-        frequency_text = format_frequency(frequency)
-        print(
-            f"\n[AUTOADJ] Frequenz {frequency_index}/{len(frequencies)}: "
-            f"{frequency_text} kHz"
-        )
-
-        bridge.send_admx(f"frequency {frequency_text}", timeout=30.0)
-
-        for pattern_index, (h_cur, l_cur, h_pot, l_pot) in enumerate(pairs, start=1):
-            point += 1
-            mux_command = f"el {h_cur} {l_cur} {h_pot} {l_pot}"
-            print(
-                f"[AUTOADJ] {point}/{total} | ADJ {pattern_index}/{len(pairs)} | "
-                f"{mux_command}"
-            )
-
-            try:
-                mux_response = bridge.send_and_wait_for(
-                    mux_command,
-                    markers=("EL HCUR=", "ERR"),
-                    timeout=2.0,
-                )
-                if "ERR" in mux_response:
-                    raise RuntimeError(mux_response.strip())
-
-                expected = (
-                    f"HCUR=S{h_cur} LCUR=S{l_cur} "
-                    f"HPOT=S{h_pot} LPOT=S{l_pot}"
-                )
-                if expected not in mux_response:
-                    raise RuntimeError(
-                        f"MUX-Bestaetigung stimmt nicht: {mux_response.strip()}"
-                    )
-
-                raw = bridge.send_admx("z", timeout=30.0)
-                samples = extract_measurements(
-                    raw.decode("utf-8", errors="replace"),
-                    mode="normal",
-                )
-                if not samples:
-                    raise RuntimeError("Keine Messwerte in der ADMX-Antwort gefunden.")
-
-                measurements.append(
-                    {
-                        "point": point,
-                        "frequency": frequency * 1000.0,
-                        "frequency_khz": frequency,
-                        "adj_index": pattern_index,
-                        "mux": {
-                            "cur_hi": h_cur,
-                            "cur_lo": l_cur,
-                            "pot_hi": h_pot,
-                            "pot_lo": l_pot,
-                        },
-                        "samples": [
-                            {
-                                "frequency": frequency * 1000.0,
-                                "values": samples[0]["values"],
-                            }
-                        ],
-                    }
-                )
-
-            except (TimeoutError, RuntimeError) as exc:
-                errors.append(
-                    {
-                        "point": point,
-                        "frequency_khz": frequency,
-                        "adj_index": pattern_index,
-                        "mux": {
-                            "cur_hi": h_cur,
-                            "cur_lo": l_cur,
-                            "pot_hi": h_pot,
-                            "pot_lo": l_pot,
-                        },
-                        "error": str(exc),
-                    }
-                )
-                print(f"[AUTOADJ][ERR] {frequency_text} kHz / {mux_command}: {exc}")
-
-    end_timestamp = datetime.now().isoformat(timespec="seconds")
-    end_env = read_environment(bridge)
-
-    if errors:
-        measurements.append({"point": point + 1, "errors": errors, "samples": []})
-
-    saved_run_id = logger.write_run(
-        pattern=pattern_name,
-        measurement_mode="sweep",
-        start_timestamp=start_timestamp,
-        start_env=start_env,
-        end_timestamp=end_timestamp,
-        end_env=end_env,
-        measurements=measurements,
-        metadata=run_metadata,
-    )
-
-    print(
-        f"\n[AUTOADJ] {pattern_name} gespeichert: {saved_run_id} "
-        f"({len(measurements) - (1 if errors else 0)}/{total} erfolgreich, "
-        f"{len(errors)} Fehler)"
-    )
-
+    configure_adjacent_measurements(bridge)
+    frames = []
+    for index, frequency in enumerate(frequencies):
+        print(f"\n[AUTOADJ] {pattern_name}: {frequency:g} kHz")
+        bridge.send_admx(f"frequency {format_frequency(frequency)}", timeout=30.0)
+        frames.append(measure_adjacent_frame(bridge, frequency, electrode_offset, index * len(ADJACENT_PAIRS)))
+    read_environment(bridge)
+    save_adjacent_run(logger, pattern_name, frames, run_metadata)
 
 
 def run_auto_adjacent2(

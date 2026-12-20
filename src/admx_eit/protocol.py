@@ -20,8 +20,9 @@ class SerialBridge:
 
     ADMX_PROMPT = b"ADMX2001>"
 
-    def __init__(self, config: SerialConfig):
+    def __init__(self, config: SerialConfig, *, quiet: bool = False):
         self.config = config
+        self.quiet = quiet
         self.ser = serial.Serial(
             port=config.port,
             baudrate=config.baud,
@@ -38,6 +39,10 @@ class SerialBridge:
 
     def start(self) -> None:
         self._reader.start()
+
+    @property
+    def connected(self) -> bool:
+        return self.ser.is_open and not self._stop_event.is_set()
 
     def close(self) -> None:
         self._stop_event.set()
@@ -65,8 +70,8 @@ class SerialBridge:
                     self._rx_condition.notify_all()
 
                 # Terminalausgabe weiterhin direkt anzeigen.
-                text = data.decode("utf-8", errors="replace")
-                print(text, end="", flush=True)
+                if not self.quiet:
+                    print(data.decode("utf-8", errors="replace"), end="", flush=True)
 
             except serial.SerialException as e:
                 print(f"\n[SERIAL ERROR] {e}")
@@ -138,6 +143,7 @@ class SerialBridge:
         markers: tuple[str, ...],
         timeout: float = 5.0,
         eol: str = "\r\n",
+        complete_line: bool = False,
     ) -> str:
         """Send an ESP32 command and wait for one of the given text markers."""
         start_idx = self._capture_start()
@@ -149,6 +155,8 @@ class SerialBridge:
         while not self._stop_event.is_set():
             with self._rx_condition:
                 response = bytes(self._rx_bytes[start_idx:])
+                if complete_line:
+                    response = response.rpartition(b"\n")[0]
 
                 if any(marker in response for marker in encoded_markers):
                     return response.decode("utf-8", errors="replace")

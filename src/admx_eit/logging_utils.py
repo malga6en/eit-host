@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Iterator, Optional, Sequence, Tuple
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 ENV_RE = re.compile(
     r"^ENV\s+T=([-+]?\d+(?:\.\d+)?)\s+RH=([-+]?\d+(?:\.\d+)?)$"
@@ -97,6 +104,74 @@ def extract_environment_values(text: str) -> Optional[Tuple[float, float]]:
 @dataclass
 class JsonLogger:
     path: Path
+    _active_runs: list[dict[str, Any]] | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def _pending_path(self) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".pending.jsonl")
+
+    @contextmanager
+    def _lock_archive(self) -> Iterator[None]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        with lock_path.open("a+b") as lock:
+            try:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise RuntimeError(f"Das Rohlog ist bereits in Benutzung: {self.path}") from exc
+            yield
+
+    @contextmanager
+    def batch(self) -> Iterator[JsonLogger]:
+        """Keep runs on disk during acquisition and update the JSON archive once."""
+        with self._lock_archive():
+            data = self._load()
+            self._recover_pending(data["runs"])
+            logger = JsonLogger(self.path)
+            logger._active_runs = data["runs"]
+            try:
+                yield logger
+            finally:
+                logger._active_runs = None
+                if self._pending_path.exists():
+                    self._recover_pending(data["runs"])
+                    self._save(data)
+                    self._pending_path.unlink()
+
+    def _recover_pending(self, runs: list[dict[str, Any]]) -> None:
+        if not self._pending_path.exists():
+            return
+        archived_ids = {
+            run_id for run in runs if isinstance(run, dict) and isinstance(run_id := run.get("run_id"), str)
+        }
+        with self._pending_path.open("r+b") as pending:
+            while line := pending.readline():
+                if not line.endswith(b"\n"):
+                    # Preserve complete records after an interrupted final write.
+                    pending.truncate(pending.tell() - len(line))
+                    break
+                run = json.loads(line)
+                run_id = run["run_id"]
+                if run_id not in archived_ids:
+                    runs.append(run)
+                    archived_ids.add(run_id)
+
+    def _append_pending(self, run: dict[str, Any]) -> str:
+        runs = self._active_runs
+        assert runs is not None
+        run_id = self._next_run_id(run["pattern"], runs)
+        run["run_id"] = run_id
+        line = (json.dumps(run, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._pending_path.open("ab") as pending:
+            pending.write(line)
+            pending.flush()
+            os.fsync(pending.fileno())
+        runs.append(run)
+        return run_id
 
     def _load(self) -> dict[str, Any]:
         if not self.path.exists() or self.path.stat().st_size == 0:
@@ -140,49 +215,32 @@ class JsonLogger:
         pattern: str,
         measurement_mode: str,
         start_timestamp: str,
-        start_env: Optional[Tuple[float, float]],
         end_timestamp: str,
-        end_env: Optional[Tuple[float, float]],
         measurements: Sequence[dict[str, Any]],
         metadata: Optional[dict[str, Any]] = None,
     ) -> str:
-        data = self._load()
-        runs = data["runs"]
-        run_id = self._next_run_id(pattern, runs)
-
         run: dict[str, Any] = {
-            "run_id": run_id,
             "pattern": pattern,
             "measurement_mode": measurement_mode,
             "start_timestamp": start_timestamp,
-            "start_env": None,
             "end_timestamp": end_timestamp,
-            "end_env": None,
             "measurements": list(measurements),
         }
 
         if metadata is not None:
             run["metadata"] = metadata
 
-        if start_env is not None:
-            run["start_env"] = {
-                "temperature_c": start_env[0],
-                "humidity_rh": start_env[1],
-            }
+        if self._active_runs is not None:
+            return self._append_pending(run)
+        with self.batch() as logger:
+            return logger._append_pending(run)
 
-        if end_env is not None:
-            run["end_env"] = {
-                "temperature_c": end_env[0],
-                "humidity_rh": end_env[1],
-            }
-
-        runs.append(run)
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _save(self, data: dict[str, Any]) -> None:
         tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
         with tmp_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
 
         tmp_path.replace(self.path)
-        return run_id

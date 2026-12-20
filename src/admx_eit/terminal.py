@@ -14,8 +14,9 @@ Measurement:
     autoadj                          # Frequenzliste x ADJ Ring 1
     autoadj2                         # Frequenzliste x ADJ Ring 2
 
-Humidity experiment:
-    auto <duration_s> <pause_s> <mist_on_s>
+EIT experiment:
+    auto [duration_s pause_s [mist_on_s]]
+    # Pro Frequenz erst Ring 1, dann Ring 2. Die CSV liegt unter data/eit_frames.
 
 Example:
     auto 2100 0 300
@@ -68,6 +69,40 @@ JSON_FILE = PROJECT_ROOT / SETTINGS["measurement"]["output_file"]
 DEFAULT_BAUD = int(SETTINGS["serial"]["baud"])
 DEFAULT_TIMEOUT = float(SETTINGS["serial"]["timeout"])
 
+HOST_ALIASES = {
+    "measure point": "z",
+    "measure point --save": "save",
+    "measure ring 1": "adj",
+    "measure ring 2": "adj2",
+    "measure ring 1 --pattern opposite": "opp",
+    "scan ring 1": "autoadj",
+    "scan ring 2": "autoadj2",
+    "scan point": "savefreq",
+    "mux show": "elshow",
+    "calibrate run": "autocalib",
+    "device env": "env",
+    "device status": "*idn?",
+    "mist on": "mist 1",
+    "mist off": "mist 0",
+    "mist status": "mistshow",
+}
+HOST_PREFIXES = {
+    "experiment start": "auto",
+    "calibrate load": "loadcal",
+    "calibrate save": "savecal",
+    "mux set": "el",
+}
+
+
+def host_command(line: str) -> str:
+    lowered = line.lower()
+    if lowered in HOST_ALIASES:
+        return HOST_ALIASES[lowered]
+    for action, old in HOST_PREFIXES.items():
+        if lowered == action or lowered.startswith(action + " "):
+            return old + line[len(action):]
+    return line
+
 
 def choose_port() -> str:
     ports = list(list_ports.comports())
@@ -89,8 +124,11 @@ def choose_port() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="ESP32 <-> ADMX2001 Terminal")
     parser.add_argument("--port", help="Serieller Port, z.B. COM5 oder /dev/ttyUSB0")
-    parser.add_argument("--baud", type=int, default=115200, help="Baudrate (default: 115200)")
-    parser.add_argument("--timeout", type=float, default=0.05, help="Serial read timeout")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Baudrate (Standard laut settings.json)")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Serial read timeout")
+    parser.add_argument("--experiment-id", help="Versuchs-ID für auto und LabControl")
+    parser.add_argument("--fill-id", help="Optionale Befüllungs-ID für auto")
+    parser.add_argument("--analyte", help="Optionales Prüfgas für auto")
     args = parser.parse_args()
 
     port = args.port or choose_port()
@@ -112,9 +150,9 @@ def main() -> int:
 
     print(f"Verbunden mit {port} @ {args.baud}")
     print(
-        "Befehle: el ... | elshow | z | env | *idn? | help | "
+        "Befehle: el ... | elshow | z | env | *idn? | help host | "
         "adj | adj2 | opp | save | savefreq | autoadj | autoadj2 | "
-        "auto [dauer_s pause_s mist_nach_s] | autocalib | "
+        "auto [dauer_s pause_s [mist_nach_s]] | autocalib | "
         "savecal <name> | loadcal <name> | exit"
     )
 
@@ -130,42 +168,53 @@ def main() -> int:
             if not line:
                 continue
 
+            if line.lower() == "help host":
+                print("Host-Befehle:")
+                for action in HOST_ALIASES:
+                    print(f"  {action}")
+                print("  experiment start [dauer_s pause_s [mist_nach_s]]")
+                print("  calibrate load <name> | calibrate save <name>")
+                print("  mux set <HCUR LCUR HPOT LPOT> | device admx <befehl>")
+                continue
+            if line.lower().startswith("device admx "):
+                try:
+                    bridge.send_admx(line[len("device admx "):].strip(), timeout=15.0)
+                except (TimeoutError, RuntimeError) as exc:
+                    print(f"[ERR] ADMX: {exc}")
+                continue
+
+            save_normal = line.lower() == "measure point --save"
+            line = host_command(line)
+
             if line.lower() in ("exit", "quit", "q"):
                 break
 
             if line.lower() == "auto" or line.lower().startswith("auto "):
                 parts = line.split()
-                if len(parts) not in (1, 4):
-                    print("[AUTO][ERR] Verwendung: auto [dauer_s pause_s mist_nach_s]")
+                if len(parts) not in (1, 3, 4):
+                    print("[AUTO][ERR] Verwendung: auto [dauer_s pause_s [mist_nach_s]]")
                     print("[AUTO] Beispiel: auto 2100 0 300")
                     continue
                 try:
-                    kwargs = {}
-                    if len(parts) == 4:
-                        duration_seconds = float(parts[1])
-                        wait_seconds = float(parts[2])
-                        mist_on_after_seconds = float(parts[3])
-                        if (
-                            duration_seconds <= 0
-                            or wait_seconds < 0
-                            or mist_on_after_seconds < 0
-                            or mist_on_after_seconds >= duration_seconds
-                        ):
-                            raise ValueError
-                        kwargs = {
-                            "duration_seconds": duration_seconds,
-                            "wait_seconds": wait_seconds,
-                            "mist_on_after_seconds": mist_on_after_seconds,
+                    timings = {}
+                    if len(parts) >= 3:
+                        timings = {
+                            "duration_seconds": float(parts[1]),
+                            "wait_seconds": float(parts[2]),
+                            "mist_on_after_seconds": float(parts[3]) if len(parts) == 4 else None,
                         }
-                    run_automatic_measurements(bridge, logger, **kwargs)
-                except ValueError:
-                    print(
-                        "[AUTO][ERR] Dauer > 0, Pause >= 0 und "
-                        "0 <= mist_nach_s < Dauer erforderlich."
+                    run_automatic_measurements(
+                        bridge, logger,
+                        experiment_id=args.experiment_id,
+                        fill_id=args.fill_id,
+                        analyte=args.analyte,
+                        **timings,
                     )
+                except ValueError as exc:
+                    print(f"[AUTO][ERR] {exc}")
                 except KeyboardInterrupt:
                     print("\n[AUTO] Durch Benutzer abgebrochen.")
-                except (TimeoutError, RuntimeError) as exc:
+                except (OSError, RuntimeError) as exc:
                     print(f"[AUTO][ERR] {exc}")
                 continue
 
@@ -214,10 +263,10 @@ def main() -> int:
                 continue
 
             if line.lower() == "save":
-                run_save(
-                    bridge,
-                    logger,
-                )
+                if save_normal:
+                    run_save(bridge, logger, measurement_mode="normal")
+                else:
+                    run_save(bridge, logger)
                 continue
 
             if line.lower() == "savefreq":
