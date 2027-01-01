@@ -20,7 +20,6 @@ from serial.tools import list_ports
 
 from .acquisition import (
     ELECTRODES_PER_RING,
-    PROJECT_ROOT,
     SETTINGS,
     AcquisitionStopped,
     MeasurementSettings,
@@ -51,6 +50,7 @@ from .experiment import (
 from .gui_live import LiveView, ViewFrame, read_frames
 from .logging_utils import JsonLogger
 from .merge_data import DEFAULT_LAB_COLUMNS, merge_csv
+from .paths import BUNDLED_ROOT, PROJECT_ROOT
 from .patterns import ADJACENT, OPPOSITE
 from .protocol import SerialBridge, SerialConfig
 
@@ -58,6 +58,9 @@ from .protocol import SerialBridge, SerialConfig
 DEVICE_GAIN = "Geräteeinstellung"
 PROFILE_GAIN = "Profil-Automatik"
 AUTORANGE_GAIN = "ADMX-Autorange"
+DURATION_LIMIT = "Dauer [s]"
+CYCLE_LIMIT = "Zyklen"
+MANUAL_STOP_LIMIT = "Bis Stopp"
 
 
 def profile_for_experiment(selected: CalibrationProfile | None, frequencies: list[float]) -> CalibrationProfile:
@@ -107,7 +110,7 @@ class ExperimentWindow:
         self.analyte = tk.StringVar()
         self.duration = tk.StringVar(value=f"{AUTO_DURATION_SECONDS:g}")
         self.cycles = tk.StringVar(value="5")
-        self.run_limit = tk.StringVar(value="Dauer [s]")
+        self.run_limit = tk.StringVar(value=DURATION_LIMIT)
         self.cycle_target: int | None = None
         self.pause = tk.StringVar(value=f"{AUTO_WAIT_SECONDS:g}")
         self.record_environment = tk.BooleanVar(value=False)
@@ -259,7 +262,8 @@ class ExperimentWindow:
             entry.grid(row=row, column=1, sticky="ew", pady=2)
             self.entries.append(entry)
         self.run_limit_box = ttk.Combobox(
-            fields, textvariable=self.run_limit, values=("Dauer [s]", "Zyklen"), state="readonly", width=12,
+            fields, textvariable=self.run_limit, values=(DURATION_LIMIT, CYCLE_LIMIT, MANUAL_STOP_LIMIT),
+            state="readonly", width=12,
         )
         self.run_limit_box.grid(row=3, column=0, sticky="w", padx=(0, 6), pady=2)
         self.run_limit_value = ttk.Entry(fields, textvariable=self.duration, width=19)
@@ -480,7 +484,12 @@ class ExperimentWindow:
         self.experiment_id.set(f"SAFE_{datetime.now():%Y%m%d_%H%M%S}_{uuid4().hex[:4]}")
 
     def update_run_limit(self, _event=None) -> None:
-        self.run_limit_value.configure(textvariable=self.cycles if self.run_limit.get() == "Zyklen" else self.duration)
+        limit = self.run_limit.get()
+        if limit == MANUAL_STOP_LIMIT:
+            self.run_limit_value.grid_remove()
+        else:
+            self.run_limit_value.configure(textvariable=self.cycles if limit == CYCLE_LIMIT else self.duration)
+            self.run_limit_value.grid()
 
     @staticmethod
     def _format_frequencies(frequencies: list[float]) -> str:
@@ -704,14 +713,15 @@ class ExperimentWindow:
                 auto_profile = profile_for_experiment(self.selected_profile, frequencies)
             duration = None
             cycles = None
-            if self.run_limit.get() == "Zyklen":
+            limit = self.run_limit.get()
+            if limit == CYCLE_LIMIT:
                 try:
                     cycles = int(self.cycles.get())
                 except ValueError as exc:
                     raise ValueError("Anzahl der Zyklen muss eine ganze Zahl ab 1 sein.") from exc
                 if cycles < 1:
                     raise ValueError("Anzahl der Zyklen muss eine ganze Zahl ab 1 sein.")
-            else:
+            elif limit == DURATION_LIMIT:
                 duration = float(self.duration.get().replace(",", "."))
                 if not isfinite(duration) or duration <= 0:
                     raise ValueError("Dauer muss endlich und größer als 0 sein.")
@@ -752,7 +762,8 @@ class ExperimentWindow:
                 return None
             if self.stop_requested.is_set():
                 return None
-            self.events.put(("status", f"Messung läuft · {experiment_id}"))
+            running = "Messung läuft bis Stopp" if limit == MANUAL_STOP_LIMIT else "Messung läuft"
+            self.events.put(("status", f"{running} · {experiment_id}"))
             return run_automatic_measurements(
                 bridge, JsonLogger(PROJECT_ROOT / SETTINGS["measurement"]["output_file"]),
                 duration, pause, None,
@@ -762,6 +773,7 @@ class ExperimentWindow:
                 settings=settings, cycle_count=cycles, record_environment=record_environment,
                 on_environment=(lambda row: self.events.put(("environment", row))) if record_environment else None,
                 gain_settings=gain_settings, include_opposite=include_opposite,
+                until_stopped=limit == MANUAL_STOP_LIMIT,
             )
 
         self.run_job("experiment", f"Bereite Messung vor · {experiment_id}", action)
@@ -974,18 +986,23 @@ def create_root(resources: ExitStack) -> tk.Tk:
 
     # Some Windows environments can initialize Tcl/Tk only from a local path.
     # Stage the scripts from the installed Python for this process if needed.
-    source = Path(sys.base_prefix) / "tcl"
+    if BUNDLED_ROOT is None:
+        source = Path(sys.base_prefix) / "tcl"
+        libraries = (source / f"tcl{tk.TclVersion}", source / f"tk{tk.TkVersion}")
+    else:
+        libraries = (BUNDLED_ROOT / "_tcl_data", BUNDLED_ROOT / "_tk_data")
     local = PROJECT_ROOT / "data"
     local.mkdir(exist_ok=True)
     target = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix=".eit-tk-", dir=local)))
-    for variable, folder in (("TCL_LIBRARY", f"tcl{tk.TclVersion}"), ("TK_LIBRARY", f"tk{tk.TkVersion}")):
-        shutil.copytree(source / folder, target / folder)
+    for variable, library in zip(("TCL_LIBRARY", "TK_LIBRARY"), libraries):
+        destination = target / library.name
+        shutil.copytree(library, destination)
         previous = os.environ.get(variable)
         if previous is None:
             resources.callback(os.environ.pop, variable, None)
         else:
             resources.callback(os.environ.__setitem__, variable, previous)
-        os.environ[variable] = str(target / folder)
+        os.environ[variable] = str(destination)
     return tk.Tk()
 
 

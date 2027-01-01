@@ -25,10 +25,10 @@ from .acquisition import (
 from .calibration import CALIBRATION_FREQUENCY_FILE, load_calibration_frequencies, select_admx_frequency, validate_frequencies
 from .eit_export import CHANNEL_MAP_IDS, EIT_FRAME_COLUMNS, write_eit_frame
 from .logging_utils import JsonLogger
+from .paths import PROJECT_ROOT
 from .patterns import ADJACENT, ELECTRODES_PER_RING, OPPOSITE, RING_PAIRS
 from .protocol import SerialBridge
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SETTINGS_FILE = PROJECT_ROOT / "config" / "settings.json"
 
 with SETTINGS_FILE.open("r", encoding="utf-8") as f:
@@ -165,13 +165,18 @@ def _record_experiment(
     measurement_metadata = {"measurement_settings": asdict(settings)} if settings is not None else {}
     if cycle_count is not None:
         measurement_metadata["cycle_count_requested"] = cycle_count
+        limit = f"Zyklen={cycle_count}"
+    elif duration_seconds is not None:
+        limit = f"Dauer={duration_seconds:g} s"
+    else:
+        measurement_metadata["until_stopped"] = True
+        limit = "Bis Stopp"
     if environment_filename is not None:
         measurement_metadata["environment_csv"] = environment_filename
     if gain_settings is not None:
         measurement_metadata["gain_settings"] = gain_settings
     mux_settle_ms = settings.mux_settle_ms if settings is not None else 0.0
 
-    limit = f"Zyklen={cycle_count}" if cycle_count is not None else f"Dauer={duration_seconds:g} s"
     print(f"[AUTO] {limit}, Pause={wait_seconds:g} s.")
     print(f"[AUTO] Pro Frequenz: Ring 1 (S1-S8), dann Ring 2 (S9-S16), je Ring {' → '.join(patterns)}.")
     print("[AUTO] Abbruch jederzeit mit Strg+C.")
@@ -251,9 +256,13 @@ def run_automatic_measurements(
     on_environment: Callable[[dict], None] | None = None,
     gain_settings: dict | None = None,
     include_opposite: bool = False,
+    until_stopped: bool = False,
 ) -> Path:
-    """Record both rings at each frequency and export one CSV row per pattern and ring."""
-    if cycle_count is None and duration_seconds is None:
+    """Record both rings at each frequency until the selected limit or a stop request."""
+    if until_stopped:
+        if cycle_count is not None or duration_seconds is not None:
+            raise ValueError("Für »Bis Stopp« darf keine Dauer oder Zykluszahl angegeben sein.")
+    elif cycle_count is None and duration_seconds is None:
         duration_seconds = AUTO_DURATION_SECONDS
     if cycle_count is not None and (type(cycle_count) is not int or cycle_count < 1):
         raise ValueError("Anzahl der Zyklen muss eine ganze Zahl ab 1 sein.")

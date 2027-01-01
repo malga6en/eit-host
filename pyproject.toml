@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eit-host"
-version = "0.1.0"
+version = "0.2.0"
 description = "Host software for an ADMX2001-based EIT measurement system"
 requires-python = ">=3.10"
 
@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 reconstruction = ["pyeit>=1.2.4"]
+windows-build = ["pyinstaller==6.22.3; sys_platform == 'win32'"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

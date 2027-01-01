@@ -17,12 +17,12 @@ from .calibration import (
     validate_frequencies,
 )
 from .logging_utils import JsonLogger, extract_environment_values, extract_measurements
+from .paths import PROJECT_ROOT
 from .patterns import (
     ADJACENT, ADJACENT_PAIRS, ELECTRODES_PER_RING, RING_PAIRS, ElectrodeTuple, adjacent_pattern, opposite_pattern,
 )
 from .protocol import SerialBridge
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SETTINGS_FILE = PROJECT_ROOT / "config" / "settings.json"
 
 with SETTINGS_FILE.open("r", encoding="utf-8") as f:

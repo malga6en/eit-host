@@ -9,9 +9,10 @@ from datetime import datetime
 from math import isclose, isfinite
 from pathlib import Path
 
+from .paths import PROJECT_ROOT
 from .protocol import SerialBridge
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
 SETTINGS_FILE = PROJECT_ROOT / "config" / "settings.json"
 
 with SETTINGS_FILE.open("r", encoding="utf-8") as f:

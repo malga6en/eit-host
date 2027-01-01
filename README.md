@@ -231,7 +231,16 @@ Default serial communication settings:
 
 ## Laboratory GUI
 
-Start the laboratory interface from the project directory with the existing Python environment.
+On 64-bit Windows, download `EIT-Messplatz-Windows-x64.exe` from [GitHub Releases](https://github.com/malga6en/eit-host/releases) and launch it. No Python installation is required. The executable creates a workspace at `%LOCALAPPDATA%\EIT-Messplatz`. The built-in configuration and calibration profiles are copied there on first launch. By default, CSV files go to `data\eit_frames` inside that workspace. You can select a different CSV folder in the GUI.
+
+To build the executable on 64-bit Windows, run these commands from the repository directory. The executable is written to `dist/`.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[windows-build]"
+.\.venv\Scripts\python.exe -m PyInstaller --clean --noconfirm windows/EIT-Messplatz.spec
+```
+
+To run from source, start the laboratory interface from the project directory with the existing Python environment.
 
 ```powershell
 .\.venv\Scripts\python.exe -m admx_eit.gui
@@ -241,7 +250,7 @@ To check Tcl/Tk on Windows, run `.\.venv\Scripts\python.exe -m tkinter`. For pro
 
 1. Select the COM port and connect.
 2. Select **Gain im Versuch** in **Kalibrierung**. When loading a profile manually, select its JSON file and click **Profil in ADMX laden**. Check the displayed gain and frequency coverage.
-3. Enter the experiment ID, fill ID and analyte. Choose **Dauer [s]** or **Zyklen**, set the cycle pause, and enter the frequencies in kHz or open a frequency JSON list. In **Zyklen** mode, entering 10 measures the full frequency list with both rings exactly ten times unless you stop the run.
+3. Enter the experiment ID, fill ID and analyte. Choose **Dauer [s]**, **Zyklen** or **Bis Stopp**, set the cycle pause, and enter the frequencies in kHz or open a frequency JSON list. In **Zyklen** mode, entering 10 measures the full frequency list with both rings exactly ten times unless you stop the run. **Bis Stopp** repeats the frequency list until you click **Stopp** and requires no duration or cycle count.
 4. Click **Versuch starten**. Select the display frequency to see the two ring tables and the mean impedance magnitude over time. **Stopp** ends acquisition between measurement points. Completed frames remain saved.
 
 The GUI uses the same EIT CSV and JSON as the terminal. **EIT-CSV ansehen** opens earlier data without a connected instrument. Tkinter is included in typical Windows Python installations, and Matplotlib is already a project dependency.
